@@ -2062,6 +2062,7 @@ dependencies = [
  "anyhow",
  "async-imap",
  "async-trait",
+ "aws-lc-rs",
  "base64 0.23.1",
  "cfg_aliases",
  "chrono",
@@ -2069,6 +2070,7 @@ dependencies = [
  "deunicode",
  "dirs",
  "encoding_rs",
+ "flate2",
  "flectar-mail-sync-client",
  "flectar-mail-sync-crypto",
  "futures",
@@ -2103,6 +2105,7 @@ dependencies = [
  "webpki-roots",
  "whatlang",
  "windows-sys 0.61.2",
+ "zeroize",
  "zip",
 ]
 

@@ -4,17 +4,31 @@ import android.net.http.X509TrustManagerExtensions;
 import android.os.Build;
 
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
+import java.security.cert.CertPathBuilder;
+import java.security.cert.CertPathBuilderException;
 import java.security.cert.CertPathValidatorException;
 import java.security.cert.CertPathValidatorException.BasicReason;
+import java.security.cert.CertStore;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateExpiredException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.CertificateNotYetValidException;
 import java.security.cert.CertificateRevokedException;
+import java.security.cert.CollectionCertStoreParameters;
+import java.security.cert.PKIXBuilderParameters;
+import java.security.cert.TrustAnchor;
+import java.security.cert.X509CertSelector;
 import java.security.cert.X509Certificate;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.Enumeration;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.TrustManagerFactory;
@@ -78,6 +92,98 @@ final class SystemTrust {
         }
     }
 
+    /**
+     * Offline PKIX validation for an S/MIME certificate chain using AndroidCAStore
+     * (system and user/MDM CAs) plus any app-imported extra trust anchors.
+     * Revocation is disabled so validation never triggers cleartext network fetches.
+     */
+    static String verifySmimeChain(byte[][] chainDer, byte[][] extraAnchorsDer, long epochSeconds) {
+        if (chainDer == null || chainDer.length == 0) {
+            return "encoding: empty certificate chain";
+        }
+        try {
+            CertificateFactory factory = CertificateFactory.getInstance("X.509");
+            List<X509Certificate> certs = new ArrayList<>(chainDer.length);
+            for (int i = 0; i < chainDer.length; i++) {
+                Certificate parsed =
+                        factory.generateCertificate(new ByteArrayInputStream(chainDer[i]));
+                if (!(parsed instanceof X509Certificate)) {
+                    return "encoding: certificate " + i + " isn't an X.509 certificate";
+                }
+                certs.add((X509Certificate) parsed);
+            }
+
+            Set<TrustAnchor> anchors = new HashSet<>();
+            KeyStore ks = KeyStore.getInstance("AndroidCAStore");
+            ks.load(null, null);
+            Enumeration<String> aliases = ks.aliases();
+            while (aliases.hasMoreElements()) {
+                String alias = aliases.nextElement();
+                Certificate cert = ks.getCertificate(alias);
+                if (cert instanceof X509Certificate) {
+                    anchors.add(new TrustAnchor((X509Certificate) cert, null));
+                }
+            }
+            if (extraAnchorsDer != null) {
+                for (byte[] der : extraAnchorsDer) {
+                    try {
+                        Certificate extra =
+                                factory.generateCertificate(new ByteArrayInputStream(der));
+                        if (extra instanceof X509Certificate) {
+                            anchors.add(new TrustAnchor((X509Certificate) extra, null));
+                        }
+                    } catch (CertificateException ignored) {
+                        // Skip malformed extra anchor entries.
+                    }
+                }
+            }
+            if (anchors.isEmpty()) {
+                return "unavailable: no trust anchors available";
+            }
+
+            X509Certificate leaf = certs.get(0);
+            X509CertSelector selector = new X509CertSelector();
+            selector.setCertificate(leaf);
+            PKIXBuilderParameters params = new PKIXBuilderParameters(anchors, selector);
+            params.setRevocationEnabled(false);
+            params.setDate(new Date(epochSeconds * 1000L));
+            CertStore store = CertStore.getInstance(
+                    "Collection", new CollectionCertStoreParameters(certs));
+            params.addCertStore(store);
+            CertPathBuilder builder = CertPathBuilder.getInstance("PKIX");
+            try {
+                builder.build(params);
+                return null;
+            } catch (CertPathBuilderException e) {
+                String verdict = refusal(e);
+                if (verdict.startsWith("expired:") || verdict.startsWith("not-yet-valid:")) {
+                    return verdict;
+                }
+                // CertPathBuilder wraps time-validity failures when no non-expired path exists;
+                // probe at the leaf's notBefore timestamp to distinguish a trusted-but-expired
+                // chain from an untrusted chain.
+                long nowMillis = epochSeconds * 1000L;
+                if (nowMillis > leaf.getNotAfter().getTime()
+                        || nowMillis < leaf.getNotBefore().getTime()) {
+                    try {
+                        params.setDate(leaf.getNotBefore());
+                        builder.build(params);
+                        return nowMillis > leaf.getNotAfter().getTime()
+                                ? "expired: " + describe(e)
+                                : "not-yet-valid: " + describe(e);
+                    } catch (GeneralSecurityException ignored) {
+                        // Still untrusted inside its validity window.
+                    }
+                }
+                return verdict;
+            }
+        } catch (CertificateException e) {
+            return refusal(e);
+        } catch (GeneralSecurityException | IOException | RuntimeException e) {
+            return "unavailable: " + describe(e);
+        }
+    }
+
     private static synchronized X509TrustManagerExtensions defaultTrust()
             throws GeneralSecurityException {
         if (defaultTrust == null) {
@@ -117,7 +223,7 @@ final class SystemTrust {
      * The kind of a refusal, from the causes Android gives. The kind only picks the advice an
      * error message gives; Android made the decision.
      */
-    private static String refusal(CertificateException error) {
+    private static String refusal(Throwable error) {
         Throwable cause = error;
         for (int depth = 0; cause != null && depth < CAUSES; depth++, cause = cause.getCause()) {
             CertPathValidatorException.Reason reason = cause instanceof CertPathValidatorException
