@@ -1100,6 +1100,9 @@ async fn create_draft(
                 attachments: Vec::new(),
                 request_read_receipt: false,
                 importance: Default::default(),
+                security_protocol: None,
+                security_sign: None,
+                security_encrypt: None,
             },
             agent.to_owned(),
         )

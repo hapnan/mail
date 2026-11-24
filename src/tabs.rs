@@ -1042,6 +1042,9 @@ impl Tabs {
             }
         }
         self.capture(true);
+        if let Some(app) = self.app() {
+            crate::message_security::clear(&app);
+        }
         self.strip.borrow_mut().active = index;
         self.restore(index);
         self.changed();

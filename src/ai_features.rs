@@ -269,6 +269,17 @@ fn summarize(app: &AppWindow) {
 /// Runs Explain, -1, or the user's prompt `index` on `text` the user selected
 /// in a message.
 fn ask(app: &AppWindow, index: i32, text: &str) {
+    let reader_id = i64::from(app.global::<EmailReader>().get_message_id());
+    if reader_id > 0 && crate::message_security::is_encrypted(reader_id) {
+        let ui = app.global::<AiSummary>();
+        ui.set_mode("answer".into());
+        ui.set_failure("service".into());
+        ui.set_detail(
+            "AI features are disabled for encrypted messages to protect decrypted content.".into(),
+        );
+        ui.set_state("failed".into());
+        return;
+    }
     let text = text.trim();
     let instruction = if index < 0 {
         Some(flectar_mail_core::ai::EXPLAIN.to_owned())

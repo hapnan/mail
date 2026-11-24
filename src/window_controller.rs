@@ -101,15 +101,18 @@ pub(super) fn create_and_register_window_lifecycle(
             return slint::CloseRequestResponse::KeepWindowShown;
         }
         if app.get_close_to_tray() {
+            crate::message_security::clear(&app);
             prepare_for_tray(&app);
             #[cfg(feature = "flatpak")]
             describe_background(&app, &runtime);
             slint::CloseRequestResponse::HideWindow
         } else if composer::open_windows() > 0 {
+            crate::message_security::clear(&app);
             LIFECYCLE.with(|lifecycle| lifecycle.quit_after_composers.set(true));
             prepare_for_tray(&app);
             slint::CloseRequestResponse::HideWindow
         } else {
+            crate::message_security::clear(&app);
             let _ = slint::quit_event_loop();
             slint::CloseRequestResponse::HideWindow
         }
@@ -121,6 +124,7 @@ pub(super) fn create_and_register_window_lifecycle(
 /// End the app, as Quit in the tray menu or a desktop's background-apps list
 /// asks.
 pub(super) fn quit(app: &AppWindow) {
+    crate::message_security::clear(app);
     let _ = app.hide();
     let _ = slint::quit_event_loop();
 }

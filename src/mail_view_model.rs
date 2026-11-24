@@ -735,6 +735,7 @@ pub(super) fn render_current(
         app.set_email_links(ModelRc::new(VecModel::default()));
         clear_reader_projection(app);
         crate::attachment_controller::clear(app);
+        crate::message_security::clear(app);
         crate::translation::clear(app);
         crate::ai_features::clear(app);
         app.global::<EmailReader>().set_message_id(-1);

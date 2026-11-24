@@ -5,6 +5,7 @@ use crate::{
     AppWindow, EmailReader, InboxState, ListAttachment, MailAttachment, MailAttachments,
     mail::MailMessage,
 };
+use flectar_mail_core::mail_security::InMemoryAttachment;
 use slint::{ComponentHandle, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
 use std::{
     borrow::Cow,
@@ -21,6 +22,80 @@ thread_local! {
     /// The file name of a message forwarded without a name or a subject to
     /// name it by, in the UI language.
     static UNNAMED_MESSAGE: RefCell<Rc<str>> = RefCell::new(Rc::from("Forwarded message.eml"));
+    /// Attachments extracted from an inline-decrypted S/MIME or OpenPGP message,
+    /// kept strictly in memory for the currently open message only.
+    static IN_MEMORY_ATTACHMENTS: RefCell<Option<(i32, Vec<InMemoryAttachment>)>> =
+        const { RefCell::new(None) };
+}
+
+/// Wipe any in-memory decrypted attachments immediately.
+pub(crate) fn clear_in_memory() {
+    IN_MEMORY_ATTACHMENTS.with(|slot| {
+        if let Some((_, mut items)) = slot.borrow_mut().take() {
+            for item in &mut items {
+                item.bytes.fill(0);
+            }
+        }
+    });
+}
+
+/// Project attachments extracted from an inline-decrypted message strictly in
+/// memory (never persisted to SQLite or the mail attachment cache).
+pub(crate) fn project_in_memory(
+    app: &AppWindow,
+    message_id: i32,
+    attachments: &[InMemoryAttachment],
+) {
+    clear_in_memory();
+    let visible: Vec<InMemoryAttachment> = attachments
+        .iter()
+        .filter(|att| !flectar_mail_core::mime::is_crypto_signature_part(&att.mime_type))
+        .cloned()
+        .collect();
+    let rows: Vec<MailAttachment> = visible
+        .iter()
+        .enumerate()
+        .map(|(index, att)| {
+            let name = if att.filename.trim().is_empty() {
+                "attachment"
+            } else {
+                att.filename.as_str()
+            };
+            let media = att
+                .mime_type
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            MailAttachment {
+                id: format!("mem:{index}").into(),
+                name: name.into(),
+                previewable: previewable(name, &media),
+                kind: file_kind(name, &media).into(),
+                detail: media.into(),
+                thumbnail: Default::default(),
+                has_thumbnail: false,
+            }
+        })
+        .collect();
+    IN_MEMORY_ATTACHMENTS.with(|slot| {
+        *slot.borrow_mut() = Some((message_id, visible));
+    });
+    app.global::<MailAttachments>()
+        .set_rows(ModelRc::new(VecModel::from(rows)));
+}
+
+fn lookup_in_memory(message_id: i32, raw_id: &str) -> Option<InMemoryAttachment> {
+    let idx = raw_id.strip_prefix("mem:")?.parse::<usize>().ok()?;
+    IN_MEMORY_ATTACHMENTS.with(|slot| {
+        let guard = slot.borrow();
+        let (owner, items) = guard.as_ref()?;
+        if *owner != message_id {
+            return None;
+        }
+        items.get(idx).cloned()
+    })
 }
 
 /// The UI language changed: a forwarded message without a name of its own
@@ -39,6 +114,7 @@ pub(crate) fn suspend() {
 }
 
 pub(crate) fn clear(app: &AppWindow) {
+    clear_in_memory();
     let ui = app.global::<MailAttachments>();
     ui.invoke_command("close".into(), "".into());
     ui.set_rows(ModelRc::default());
@@ -54,6 +130,8 @@ pub(crate) fn project(app: &AppWindow, email: &MailMessage, same: bool) {
     });
     if !same {
         clear(app);
+    } else {
+        clear_in_memory();
     }
     let mut rows = attachment_rows(&email.attachments);
     if let Some(previous) = previous {
@@ -74,6 +152,13 @@ pub(crate) fn project(app: &AppWindow, email: &MailMessage, same: bool) {
 }
 
 fn visible_attachment(attachment: &flectar_mail_core::models::AttachmentMeta) -> bool {
+    if attachment
+        .mime_type
+        .as_deref()
+        .is_some_and(flectar_mail_core::mime::is_crypto_signature_part)
+    {
+        return false;
+    }
     !attachment.is_inline
         || attachment
             .filename
@@ -360,10 +445,38 @@ fn file_kind(name: &str, media: &str) -> &'static str {
     }
 }
 
+#[derive(Clone)]
+enum SelectedAttachment {
+    Stored(flectar_mail_core::models::AttachmentMeta),
+    InMemory(InMemoryAttachment),
+}
+
+impl SelectedAttachment {
+    fn filename(&self) -> &str {
+        match self {
+            Self::Stored(a) => a.filename.as_deref().unwrap_or("attachment"),
+            Self::InMemory(a) => {
+                if a.filename.trim().is_empty() {
+                    "attachment"
+                } else {
+                    a.filename.as_str()
+                }
+            }
+        }
+    }
+
+    fn size(&self) -> Option<i64> {
+        match self {
+            Self::Stored(a) => a.size,
+            Self::InMemory(a) => i64::try_from(a.bytes.len()).ok(),
+        }
+    }
+}
+
 struct Session {
     task: Option<tokio::task::AbortHandle>,
     document: Option<Arc<Vec<u8>>>,
-    selected: Option<flectar_mail_core::models::AttachmentMeta>,
+    selected: Option<SelectedAttachment>,
 }
 impl Session {
     fn stop(&mut self) {
@@ -371,7 +484,9 @@ impl Session {
             task.abort();
         }
         self.document = None;
-        self.selected = None;
+        if let Some(SelectedAttachment::InMemory(mut mem)) = self.selected.take() {
+            mem.bytes.fill(0);
+        }
     }
 }
 impl Drop for Session {
@@ -614,26 +729,32 @@ pub(crate) fn register(
             let listed = matches!(action.as_str(), "preview-listed" | "download-listed");
             let selected = if action == "page" || action == "download-current" {
                 session.borrow().selected.clone()
+            } else if !listed && value.starts_with("mem:") {
+                lookup_in_memory(message, &value).map(SelectedAttachment::InMemory)
             } else {
-                value.parse::<i64>().ok().and_then(|id| {
-                    let state = state.borrow();
-                    if listed {
-                        state
-                            .messages
-                            .iter()
-                            .filter_map(|m| m.first_attachment.as_ref())
-                            .find(|a| a.id == id)
-                            .cloned()
-                    } else {
-                        state
-                            .conversation_messages
-                            .iter()
-                            .chain(state.messages.iter())
-                            .find(|m| m.id == message)
-                            .and_then(|m| m.attachments.iter().find(|a| a.id == id))
-                            .cloned()
-                    }
-                })
+                value
+                    .parse::<i64>()
+                    .ok()
+                    .and_then(|id| {
+                        let state = state.borrow();
+                        if listed {
+                            state
+                                .messages
+                                .iter()
+                                .filter_map(|m| m.first_attachment.as_ref())
+                                .find(|a| a.id == id)
+                                .cloned()
+                        } else {
+                            state
+                                .conversation_messages
+                                .iter()
+                                .chain(state.messages.iter())
+                                .find(|m| m.id == message)
+                                .and_then(|m| m.attachments.iter().find(|a| a.id == id))
+                                .cloned()
+                        }
+                    })
+                    .map(SelectedAttachment::Stored)
             };
             let Some(selected) = selected else {
                 return;
@@ -644,21 +765,24 @@ pub(crate) fn register(
                 _ => action,
             };
             if action == "thumbnail" {
+                let SelectedAttachment::Stored(stored) = selected else {
+                    return;
+                };
                 let core_id = Arc::as_ptr(&core) as usize;
-                if !thumbnail_candidate(&selected)
+                if !thumbnail_candidate(&stored)
                     || !pending_thumbnails
                         .borrow_mut()
-                        .insert((core_id, message, selected.id))
+                        .insert((core_id, message, stored.id))
                 {
                     return;
                 }
                 if thumbnail_job_sender
-                    .try_send((message, selected.clone(), core))
+                    .try_send((message, stored.clone(), core))
                     .is_err()
                 {
                     pending_thumbnails
                         .borrow_mut()
-                        .remove(&(core_id, message, selected.id));
+                        .remove(&(core_id, message, stored.id));
                 }
                 return;
             }
@@ -680,13 +804,7 @@ pub(crate) fn register(
             session.borrow_mut().selected = Some(selected.clone());
             *context.borrow_mut() = Some((core.clone(), message));
             if action != "page" {
-                ui.set_name(
-                    selected
-                        .filename
-                        .clone()
-                        .unwrap_or_else(|| "attachment".into())
-                        .into(),
-                );
+                ui.set_name(selected.filename().into());
                 ui.set_pages(0);
                 ui.set_image(Default::default());
                 ui.set_text("".into());
@@ -709,48 +827,92 @@ pub(crate) fn register(
                             .map(|page| Some(Preview::Pdf(data, page)));
                     }
                     let download = action == "download" || action == "download-current";
-                    if !download && selected.size.is_some_and(|size| size > 16 * 1024 * 1024) {
+                    if !download && selected.size().is_some_and(|size| size > 16 * 1024 * 1024) {
                         return Err(
                             "This attachment is too large to preview. Download it to view locally."
                                 .into(),
                         );
                     }
-                    let path = core
-                        .get_attachment(selected.id)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    if download {
-                        let dialog = crate::documents::download_dialog_for(&core).await;
-                        documents
-                            .export_with(
-                                path.into(),
-                                crate::documents::safe_name(
-                                    selected.filename.as_deref().unwrap_or("attachment"),
-                                ),
-                                dialog,
+                    match selected {
+                        SelectedAttachment::Stored(stored) => {
+                            let path = core
+                                .get_attachment(stored.id)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            if download {
+                                let dialog = crate::documents::download_dialog_for(&core).await;
+                                documents
+                                    .export_with(
+                                        path.into(),
+                                        crate::documents::safe_name(
+                                            stored.filename.as_deref().unwrap_or("attachment"),
+                                        ),
+                                        dialog,
+                                    )
+                                    .await?;
+                                return Ok(None);
+                            }
+                            let file = tokio::fs::File::open(path)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            let bytes = read_preview_bytes(file, 16 * 1024 * 1024 + 1).await?;
+                            if bytes.len() > 16 * 1024 * 1024 {
+                                return Err(
+                                    "This attachment is too large to preview. Download it to view locally."
+                                        .into(),
+                                );
+                            }
+                            preview(
+                                bytes,
+                                stored
+                                    .mime_type
+                                    .as_deref()
+                                    .unwrap_or("application/octet-stream"),
                             )
-                            .await?;
-                        return Ok(None);
+                            .await
+                            .map(Some)
+                        }
+                        SelectedAttachment::InMemory(mut mem) => {
+                            if download {
+                                let name = crate::documents::safe_name(
+                                    if mem.filename.trim().is_empty() {
+                                        "attachment"
+                                    } else {
+                                        mem.filename.as_str()
+                                    },
+                                );
+                                let dialog = crate::documents::download_dialog_for(&core).await;
+                                let temp = tempfile::Builder::new()
+                                    .prefix("flectar-dec-")
+                                    .tempfile()
+                                    .map_err(|e| e.to_string())?;
+                                let temp_path = temp.path().to_path_buf();
+                                tokio::fs::write(&temp_path, &mem.bytes)
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                                mem.bytes.fill(0);
+                                let export_res =
+                                    documents.export_with(temp_path, name, dialog).await;
+                                drop(temp);
+                                export_res?;
+                                return Ok(None);
+                            }
+                            if mem.bytes.len() > 16 * 1024 * 1024 {
+                                mem.bytes.fill(0);
+                                return Err(
+                                    "This attachment is too large to preview. Download it to view locally."
+                                        .into(),
+                                );
+                            }
+                            let mime = if mem.mime_type.trim().is_empty() {
+                                "application/octet-stream".to_owned()
+                            } else {
+                                mem.mime_type.clone()
+                            };
+                            let bytes = std::mem::take(&mut mem.bytes);
+                            preview(bytes, &mime).await.map(Some)
+                        }
                     }
-                    let file = tokio::fs::File::open(path)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    let bytes = read_preview_bytes(file, 16 * 1024 * 1024 + 1).await?;
-                    if bytes.len() > 16 * 1024 * 1024 {
-                        return Err(
-                            "This attachment is too large to preview. Download it to view locally."
-                                .into(),
-                        );
-                    }
-                    preview(
-                        bytes,
-                        selected
-                            .mime_type
-                            .as_deref()
-                            .unwrap_or("application/octet-stream"),
-                    )
-                    .await
-                    .map(Some)
                 }
                 .await;
                 if sender.send((revision, message, core, result)).await.is_ok() {
@@ -934,5 +1096,36 @@ mod tests {
                 ("Mensaje reenviado.eml", "message", false),
             ]
         );
+    }
+
+    #[test]
+    fn crypto_signature_parts_are_hidden_from_attachment_list() {
+        use flectar_mail_core::models::AttachmentMeta;
+        let files = vec![
+            AttachmentMeta {
+                id: 1,
+                filename: Some("smime.p7s".into()),
+                mime_type: Some("application/pkcs7-signature".into()),
+                size: Some(2048),
+                is_inline: false,
+            },
+            AttachmentMeta {
+                id: 2,
+                filename: Some("signature.asc".into()),
+                mime_type: Some("application/pgp-signature".into()),
+                size: Some(512),
+                is_inline: false,
+            },
+            AttachmentMeta {
+                id: 3,
+                filename: Some("report.pdf".into()),
+                mime_type: Some("application/pdf".into()),
+                size: Some(1024),
+                is_inline: false,
+            },
+        ];
+        let rows = attachment_rows(&files);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "report.pdf");
     }
 }

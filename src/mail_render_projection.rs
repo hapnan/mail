@@ -229,11 +229,33 @@ pub(super) fn apply_email(
     block.set_blocked(email.sender_blocked);
     crate::invitation::project(app, &email);
     crate::read_receipts::project(app, &email);
+    crate::message_security::project(app, &email);
     crate::translation::project(app, &email);
     crate::ai_features::project(app, &email);
+    let stored_has_body = email
+        .html
+        .as_deref()
+        .is_some_and(|h| !h.trim().is_empty())
+        || email
+            .text
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty());
+    let decrypted = crate::message_security::decrypted_view(i64::from(email.id), stored_has_body);
+    let effective_allow_remote_images = if decrypted.as_ref().is_some_and(|d| d.was_encrypted) {
+        false
+    } else {
+        allow_remote_images
+    };
     let reader = app.global::<EmailReader>();
     reader.set_body_pending(email.body_pending);
-    reader.set_authored_text(email.text.clone().unwrap_or_default().into());
+    reader.set_authored_text(
+        decrypted
+            .as_ref()
+            .map(|d| d.text.clone())
+            .or_else(|| email.text.clone())
+            .unwrap_or_default()
+            .into(),
+    );
     let same_message = reader.get_message_id() == email.id;
     let mut scroll = if same_message {
         app.get_email_scroll_y()
@@ -252,7 +274,14 @@ pub(super) fn apply_email(
         reader.set_notice("".into());
         reader.set_destination("".into());
     }
-    crate::attachment_controller::project(app, &email, same_message);
+    if let Some(ref dec) = decrypted {
+        if !same_message {
+            crate::attachment_controller::clear(app);
+        }
+        crate::attachment_controller::project_in_memory(app, email.id, &dec.attachments);
+    } else {
+        crate::attachment_controller::project(app, &email, same_message);
+    }
     app.set_email_scroll_y(scroll);
 
     let preview = display_preview(&email.preview);
@@ -260,10 +289,31 @@ pub(super) fn apply_email(
         "<html><body style=\"font-family:Arial,sans-serif;padding:32px;line-height:1.6;color:#303348\"><p>{}</p></body></html>",
         preview
     );
-    // A message the user translated shows its translation (#240).
-    let translation = crate::translation::shown_html(i64::from(email.id));
-    let html = translation
+    let decrypted_html = decrypted.as_ref().map(|d| {
+        if let Some(html) = d.html.as_deref().filter(|h| !h.trim().is_empty()) {
+            html.to_owned()
+        } else {
+            let escaped = d
+                .text
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('\n', "<br>");
+            format!(
+                "<html><body style=\"font-family:Arial,sans-serif;padding:24px;line-height:1.6;color:#303348\"><p>{escaped}</p></body></html>"
+            )
+        }
+    });
+    // A message the user translated shows its translation (#240), unless
+    // showing inline decrypted content (which never goes to translation).
+    let translation = if decrypted.is_some() {
+        None
+    } else {
+        crate::translation::shown_html(i64::from(email.id))
+    };
+    let html = decrypted_html
         .as_deref()
+        .or(translation.as_deref())
         .or(email.html.as_deref())
         .unwrap_or(&fallback_html);
     email_renderer
@@ -272,16 +322,22 @@ pub(super) fn apply_email(
     use std::hash::{Hash, Hasher};
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     html.hash(&mut hash);
-    let key = (hash.finish(), allow_remote_images);
+    let key = (hash.finish(), effective_allow_remote_images);
     if same_message && email_renderer.borrow().loaded_key == Some(key) {
         return Ok(());
     }
-    let blocked = renderer::has_remote_images(html) && !allow_remote_images;
+    let blocked = renderer::has_remote_images(html) && !effective_allow_remote_images;
     if same_message && app.get_remote_images_blocked() != blocked {
         scroll = (scroll + if blocked { -60.0 } else { 60.0 }).min(0.0);
     }
     // The source is the message's own, translated or not.
-    app.set_selected_source(email.html.as_deref().unwrap_or(&fallback_html).into());
+    app.set_selected_source(
+        decrypted_html
+            .as_deref()
+            .or(email.html.as_deref())
+            .unwrap_or(&fallback_html)
+            .into(),
+    );
     app.set_remote_images_blocked(blocked);
     app.set_email_scroll_y(scroll);
     // Store readable recovery content before entering any renderer code.
@@ -307,7 +363,7 @@ pub(super) fn apply_email(
     reader.set_images(ModelRc::default());
     let prepare_result = email_renderer
         .borrow()
-        .prepare_email_html(html, allow_remote_images);
+        .prepare_email_html(html, effective_allow_remote_images);
     let prepared = match prepare_result {
         Ok(prepared) => prepared,
         Err(error) => {

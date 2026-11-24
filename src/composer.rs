@@ -122,6 +122,20 @@ pub(super) struct ComposeSession {
     added_copies: RefCell<automatic_copies::Added>,
     /// A sender has been chosen for the message since it opened.
     sender_chosen: Cell<bool>,
+    /// Per-account security settings (S/MIME & OpenPGP), resolved per sender identity.
+    account_security: RefCell<flectar_mail_core::mail_security::MailSecurity>,
+    /// True once the user explicitly changed security controls or opened a draft with saved overrides.
+    security_user_overridden: Cell<bool>,
+    /// Generation counter for async compose security readiness checks.
+    security_readiness_generation: Cell<u64>,
+    /// Protocol of an encrypted message this draft replies to or forwards.
+    reply_to_encrypted_protocol: Cell<Option<flectar_mail_core::mail_security::SecurityProtocol>>,
+    /// True when the draft currently quotes decrypted text from an encrypted message.
+    has_decrypted_quote: Cell<bool>,
+    /// True once the user confirmed sending/saving a decrypted quote unencrypted.
+    plaintext_quote_confirmed: Cell<bool>,
+    /// Requested `(protocol_idx, sign, encrypt)` waiting on decrypted-quote warning choice.
+    pending_plaintext_selection: Cell<Option<(i32, bool, bool)>>,
     spelling: MessageSpelling,
     photos: MessagePhotos,
     /// The message goes out as plain text only.
@@ -682,6 +696,12 @@ fn copy_preferences(from: &AccountMailPreferences<'_>, to: &AccountMailPreferenc
     to.set_composer_signature_names(from.get_composer_signature_names());
     to.set_composer_signature_index(from.get_composer_signature_index());
     to.set_composer_security(from.get_composer_security());
+    to.set_composer_security_protocol(from.get_composer_security_protocol());
+    to.set_composer_security_sign(from.get_composer_security_sign());
+    to.set_composer_security_encrypt(from.get_composer_security_encrypt());
+    to.set_composer_security_ready(from.get_composer_security_ready());
+    to.set_composer_security_warning(from.get_composer_security_warning());
+    to.set_composer_decrypted_quote_warning(from.get_composer_decrypted_quote_warning());
     to.set_composer_preferences_ready(from.get_composer_preferences_ready());
 }
 
@@ -793,6 +813,13 @@ impl Composers {
             copies: RefCell::default(),
             added_copies: RefCell::default(),
             sender_chosen: Cell::new(false),
+            account_security: RefCell::default(),
+            security_user_overridden: Cell::new(false),
+            security_readiness_generation: Cell::new(0),
+            reply_to_encrypted_protocol: Cell::new(None),
+            has_decrypted_quote: Cell::new(false),
+            plaintext_quote_confirmed: Cell::new(false),
+            pending_plaintext_selection: Cell::new(None),
             spelling: MessageSpelling::default(),
             photos: MessagePhotos::default(),
             plain_text: Cell::new(false),
@@ -980,10 +1007,17 @@ impl Composers {
                     .filter(|name| !name.trim().is_empty())
                     .unwrap_or_else(|| account.email.clone())
             });
+        let encrypted_context = crate::message_security::active_encrypted_context(source.message_id);
+        let selected_plain = app.get_selected_plain_text();
+        let fallback_plain = encrypted_context
+            .as_ref()
+            .map(|(_, _, text)| text.as_str())
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| selected_plain.as_str());
         let prepared = match prepare_message_compose(
             &source,
             action,
-            app.get_selected_plain_text().as_str(),
+            fallback_plain,
             |message| translated(app, &message).into(),
         ) {
             Ok(prepared) => prepared,
@@ -1052,6 +1086,35 @@ impl Composers {
         }
         *session.intent.borrow_mut() = prepared.intent;
         session.show(action, Some(prepared.sender_email));
+        if let Some((proto, _, _)) = encrypted_context {
+            let effective_proto = match proto {
+                flectar_mail_core::mail_security::SecurityProtocol::None => {
+                    flectar_mail_core::mail_security::SecurityProtocol::Smime
+                }
+                other => other,
+            };
+            let proto_idx = match effective_proto {
+                flectar_mail_core::mail_security::SecurityProtocol::Smime => 1,
+                flectar_mail_core::mail_security::SecurityProtocol::OpenPgp => 2,
+                flectar_mail_core::mail_security::SecurityProtocol::None => 0,
+            };
+            session.reply_to_encrypted_protocol.set(Some(effective_proto));
+            session.has_decrypted_quote.set(true);
+            session.plaintext_quote_confirmed.set(false);
+            session.security_user_overridden.set(true);
+            let prefs = host.preferences();
+            prefs.set_composer_security_protocol(proto_idx);
+            prefs.set_composer_security_encrypt(true);
+            prefs.set_composer_security(
+                account_mail_preferences::security_summary_for(
+                    effective_proto,
+                    prefs.get_composer_security_sign(),
+                    true,
+                )
+                .into(),
+            );
+            session.check_security_readiness();
+        }
         // A forward, and a message edited as new, carry the original's files.
         if matches!(action, "forward" | "edit_as_new") {
             session.attach_original_files(&core, source.attachments);
@@ -1308,7 +1371,33 @@ impl Composers {
             in_reply_to_header: draft.in_reply_to_header,
             draft_id: draft.draft_id,
         };
+        let saved_security = (
+            draft.security_protocol,
+            draft.security_sign,
+            draft.security_encrypt,
+        );
         session.show(mode, Some(draft_sender_email));
+        if saved_security.0.is_some() || saved_security.1.is_some() || saved_security.2.is_some() {
+            let proto = saved_security
+                .0
+                .unwrap_or(flectar_mail_core::mail_security::SecurityProtocol::None);
+            let sign = saved_security.1.unwrap_or(false);
+            let encrypt = saved_security.2.unwrap_or(false);
+            let proto_idx = match proto {
+                flectar_mail_core::mail_security::SecurityProtocol::None => 0,
+                flectar_mail_core::mail_security::SecurityProtocol::Smime => 1,
+                flectar_mail_core::mail_security::SecurityProtocol::OpenPgp => 2,
+            };
+            session.security_user_overridden.set(true);
+            let prefs = host.preferences();
+            prefs.set_composer_security_protocol(proto_idx);
+            prefs.set_composer_security_sign(sign);
+            prefs.set_composer_security_encrypt(encrypt);
+            prefs.set_composer_security(
+                account_mail_preferences::security_summary_for(proto, sign, encrypt).into(),
+            );
+            session.check_security_readiness();
+        }
         Some(session)
     }
 
@@ -2337,6 +2426,30 @@ impl ComposeSession {
         preferences.on_composer_signature(move |index| {
             if let Some(session) = weak.upgrade() {
                 session.choose_signature(index);
+            }
+        });
+        let weak = self.reference();
+        preferences.on_composer_security_changed(move |proto, sign, encrypt| {
+            if let Some(session) = weak.upgrade() {
+                session.change_security(proto, sign, encrypt);
+            }
+        });
+        let weak = self.reference();
+        preferences.on_composer_recipients_changed(move || {
+            if let Some(session) = weak.upgrade() {
+                session.check_security_readiness();
+            }
+        });
+        let weak = self.reference();
+        preferences.on_composer_strip_decrypted_quote(move || {
+            if let Some(session) = weak.upgrade() {
+                session.strip_decrypted_quote();
+            }
+        });
+        let weak = self.reference();
+        preferences.on_composer_confirm_plaintext_quote(move || {
+            if let Some(session) = weak.upgrade() {
+                session.confirm_plaintext_quote();
             }
         });
     }
@@ -3815,6 +3928,24 @@ impl ComposeSession {
             );
             return;
         }
+        if preferences.get_composer_decrypted_quote_warning() {
+            ui.set_notice(
+                UiMessage::plain(
+                    "Remove the quoted decrypted text or keep encryption enabled before continuing.",
+                ),
+                true,
+            );
+            return;
+        }
+        let sec_protocol = match preferences.get_composer_security_protocol() {
+            1 => flectar_mail_core::mail_security::SecurityProtocol::Smime,
+            2 => flectar_mail_core::mail_security::SecurityProtocol::OpenPgp,
+            _ => flectar_mail_core::mail_security::SecurityProtocol::None,
+        };
+        let sec_sign = preferences.get_composer_security_sign()
+            && sec_protocol != flectar_mail_core::mail_security::SecurityProtocol::None;
+        let sec_encrypt = preferences.get_composer_security_encrypt()
+            && sec_protocol != flectar_mail_core::mail_security::SecurityProtocol::None;
         let message = ComposeMessage {
             draft_id: intent.draft_id,
             account_id: i64::from(account_id),
@@ -3831,6 +3962,9 @@ impl ComposeSession {
             in_reply_to_header: intent.in_reply_to_header.as_deref(),
             request_read_receipt: ui.get_request_receipt(),
             importance: Importance::from_i64(i64::from(ui.get_importance())),
+            security_protocol: Some(sec_protocol),
+            security_sign: Some(sec_sign),
+            security_encrypt: Some(sec_encrypt),
         };
         let remind_at = self.remind_at.get();
         if let Some(send_at) = send_at {
@@ -4201,6 +4335,14 @@ impl ComposeSession {
         self.copies.borrow_mut().clear();
         *self.added_copies.borrow_mut() = automatic_copies::Added::default();
         self.sender_chosen.set(false);
+        *self.account_security.borrow_mut() = Default::default();
+        self.security_user_overridden.set(false);
+        self.security_readiness_generation
+            .set(self.security_readiness_generation.get().wrapping_add(1));
+        self.reply_to_encrypted_protocol.set(None);
+        self.has_decrypted_quote.set(false);
+        self.plaintext_quote_confirmed.set(false);
+        self.pending_plaintext_selection.set(None);
         let Some(host) = self.host() else {
             return;
         };
@@ -4213,6 +4355,12 @@ impl ComposeSession {
         preferences.set_composer_sender_email("".into());
         preferences.set_composer_sender_picker_open(false);
         preferences.set_composer_security("".into());
+        preferences.set_composer_security_protocol(0);
+        preferences.set_composer_security_sign(false);
+        preferences.set_composer_security_encrypt(false);
+        preferences.set_composer_security_ready(true);
+        preferences.set_composer_security_warning("".into());
+        preferences.set_composer_decrypted_quote_warning(false);
         preferences.set_composer_preferences_ready(false);
     }
 
@@ -4342,6 +4490,7 @@ impl ComposeSession {
             &requested,
             config.settings.default_sender_email.as_deref(),
         );
+        *self.account_security.borrow_mut() = config.settings.security.clone();
         preferences.set_composer_preferences_ready(true);
         preferences.invoke_composer_sender(i32::try_from(sender_index).unwrap_or(0));
         let signatures = account_mail_preferences::choices(&settings, i64::from(account_id));
@@ -4349,9 +4498,6 @@ impl ComposeSession {
         names.extend(signatures.iter().map(|s| SharedString::from(&s.name)));
         preferences.set_composer_signature_names(ModelRc::new(VecModel::from(names)));
         *self.signatures.borrow_mut() = signatures.clone();
-        preferences.set_composer_security(
-            account_mail_preferences::security_summary(&config.settings.security).into(),
-        );
         // A draft, and a message edited as new, have whatever signature they
         // had.
         if matches!(ui.get_mode().as_str(), "draft" | "edit_as_new") {
@@ -4394,6 +4540,252 @@ impl ComposeSession {
         preferences.set_composer_sender_index(index);
         preferences.set_composer_sender_email(identity.email.clone());
         self.apply_copies(&identity.email);
+        if !self.security_user_overridden.get() {
+            self.apply_identity_security_defaults(&identity.email);
+        } else if let Some(proto) = self.reply_to_encrypted_protocol.get() {
+            // Replying to an encrypted message keeps encryption on, while
+            // inheriting the identity's sign-by-default preference.
+            let id_policy = self.account_security.borrow().for_identity(&identity.email);
+            let default_sign = match proto {
+                flectar_mail_core::mail_security::SecurityProtocol::Smime => {
+                    id_policy.smime.sign_by_default
+                }
+                flectar_mail_core::mail_security::SecurityProtocol::OpenPgp => {
+                    id_policy.openpgp.sign_by_default
+                }
+                flectar_mail_core::mail_security::SecurityProtocol::None => false,
+            };
+            if default_sign && !preferences.get_composer_security_sign() {
+                preferences.set_composer_security_sign(true);
+                preferences.set_composer_security(
+                    account_mail_preferences::security_summary_for(
+                        proto,
+                        true,
+                        preferences.get_composer_security_encrypt(),
+                    )
+                    .into(),
+                );
+            }
+        }
+        self.check_security_readiness();
+    }
+
+    fn apply_identity_security_defaults(&self, sender_email: &str) {
+        let Some(host) = self.host() else {
+            return;
+        };
+        let preferences = host.preferences();
+        let identity = self.account_security.borrow().for_identity(sender_email);
+        let (proto_idx, sign, encrypt) = match identity.protocol {
+            flectar_mail_core::mail_security::SecurityProtocol::None => (0, false, false),
+            flectar_mail_core::mail_security::SecurityProtocol::Smime => (
+                1,
+                identity.smime.sign_by_default,
+                identity.smime.require_encryption,
+            ),
+            flectar_mail_core::mail_security::SecurityProtocol::OpenPgp => (
+                2,
+                identity.openpgp.sign_by_default,
+                identity.openpgp.require_encryption,
+            ),
+        };
+        preferences.set_composer_security_protocol(proto_idx);
+        preferences.set_composer_security_sign(sign);
+        preferences.set_composer_security_encrypt(encrypt);
+        preferences.set_composer_security(
+            account_mail_preferences::security_summary_identity(&identity).into(),
+        );
+        preferences.set_composer_security_ready(true);
+        preferences.set_composer_security_warning("".into());
+    }
+
+    fn change_security(&self, proto_idx: i32, sign: bool, encrypt: bool) {
+        let Some(host) = self.host() else {
+            return;
+        };
+        let preferences = host.preferences();
+        let effective_encrypt = proto_idx != 0 && encrypt;
+        if !effective_encrypt
+            && self.has_decrypted_quote.get()
+            && !self.plaintext_quote_confirmed.get()
+        {
+            self.pending_plaintext_selection
+                .set(Some((proto_idx, sign, encrypt)));
+            preferences.set_composer_decrypted_quote_warning(true);
+            return;
+        }
+        self.pending_plaintext_selection.set(None);
+        preferences.set_composer_decrypted_quote_warning(false);
+        self.apply_security_selection(proto_idx, sign, encrypt);
+    }
+
+    fn apply_security_selection(&self, proto_idx: i32, sign: bool, encrypt: bool) {
+        let Some(host) = self.host() else {
+            return;
+        };
+        let preferences = host.preferences();
+        let proto = match proto_idx {
+            1 => flectar_mail_core::mail_security::SecurityProtocol::Smime,
+            2 => flectar_mail_core::mail_security::SecurityProtocol::OpenPgp,
+            _ => flectar_mail_core::mail_security::SecurityProtocol::None,
+        };
+        let (eff_sign, eff_enc) = if proto == flectar_mail_core::mail_security::SecurityProtocol::None
+        {
+            (false, false)
+        } else {
+            (sign, encrypt)
+        };
+        self.security_user_overridden.set(true);
+        preferences.set_composer_security_protocol(proto_idx);
+        preferences.set_composer_security_sign(eff_sign);
+        preferences.set_composer_security_encrypt(eff_enc);
+        preferences.set_composer_security(
+            account_mail_preferences::security_summary_for(proto, eff_sign, eff_enc).into(),
+        );
+        self.check_security_readiness();
+    }
+
+    fn strip_decrypted_quote(&self) {
+        let Some(host) = self.host() else {
+            return;
+        };
+        let ui = host.ui();
+        let preferences = host.preferences();
+        self.set_quote(&ui, None);
+        *self.left_out_quote.borrow_mut() = None;
+        self.has_decrypted_quote.set(false);
+        preferences.set_composer_decrypted_quote_warning(false);
+        if let Some((proto_idx, sign, encrypt)) = self.pending_plaintext_selection.take() {
+            self.apply_security_selection(proto_idx, sign, encrypt);
+        }
+    }
+
+    fn confirm_plaintext_quote(&self) {
+        let Some(host) = self.host() else {
+            return;
+        };
+        let preferences = host.preferences();
+        self.plaintext_quote_confirmed.set(true);
+        preferences.set_composer_decrypted_quote_warning(false);
+        if let Some((proto_idx, sign, encrypt)) = self.pending_plaintext_selection.take() {
+            self.apply_security_selection(proto_idx, sign, encrypt);
+        }
+    }
+
+    fn check_security_readiness(&self) {
+        let (Some(composers), Some(host)) = (self.composers(), self.host()) else {
+            return;
+        };
+        let ui = host.ui();
+        let preferences = host.preferences();
+        let proto = match preferences.get_composer_security_protocol() {
+            1 => flectar_mail_core::mail_security::SecurityProtocol::Smime,
+            2 => flectar_mail_core::mail_security::SecurityProtocol::OpenPgp,
+            _ => flectar_mail_core::mail_security::SecurityProtocol::None,
+        };
+        let sign = preferences.get_composer_security_sign();
+        let encrypt = preferences.get_composer_security_encrypt();
+        if proto == flectar_mail_core::mail_security::SecurityProtocol::None || (!sign && !encrypt)
+        {
+            preferences.set_composer_security_ready(true);
+            preferences.set_composer_security_warning("".into());
+            return;
+        }
+        let Some(core) = composers
+            .state
+            .borrow()
+            .core
+            .as_ref()
+            .map(CoreMailSource::file_core)
+        else {
+            return;
+        };
+        let account_id = i64::from(ui.get_account_id());
+        let from_email = preferences.get_composer_sender_email().to_string();
+        let parse_list = |s: &str| -> Vec<Address> {
+            s.split([',', ';', '\n'])
+                .filter_map(|part| {
+                    let part = part.trim();
+                    if part.is_empty() {
+                        return None;
+                    }
+                    let email = if let (Some(start), Some(end)) = (part.rfind('<'), part.rfind('>'))
+                        && end > start + 1
+                    {
+                        part[start + 1..end].trim().to_owned()
+                    } else {
+                        part.to_owned()
+                    };
+                    Some(Address { name: None, email })
+                })
+                .collect()
+        };
+        let mut all_recipients = parse_list(&ui.get_to());
+        all_recipients.extend(parse_list(&ui.get_cc()));
+        all_recipients.extend(parse_list(&ui.get_bcc()));
+
+        let expected = self.security_readiness_generation.get().wrapping_add(1);
+        self.security_readiness_generation.set(expected);
+        let task = composers.runtime.spawn(async move {
+            core.check_compose_security_readiness(
+                account_id,
+                from_email,
+                proto,
+                sign,
+                encrypt,
+                all_recipients,
+            )
+            .await
+            .map_err(|e| e.to_string())
+        });
+        let abort = task.abort_handle();
+        let weak = self.this.clone();
+        if slint::spawn_local(async move {
+            let result = task.await.unwrap_or_else(|e| Err(e.to_string()));
+            let Some(session) = weak.upgrade() else {
+                return;
+            };
+            if session.security_readiness_generation.get() != expected {
+                return;
+            }
+            let Some(host) = session.host() else {
+                return;
+            };
+            let prefs = host.preferences();
+            match result {
+                Ok(readiness) => {
+                    prefs.set_composer_security_ready(readiness.can_send);
+                    let mut notes = Vec::new();
+                    if !readiness.sender_ready && !readiness.sender_detail.trim().is_empty() {
+                        notes.push(readiness.sender_detail);
+                    }
+                    let missing: Vec<String> = readiness
+                        .recipients
+                        .iter()
+                        .filter(|r| !r.ready)
+                        .map(|r| {
+                            if r.detail.trim().is_empty() {
+                                r.email.clone()
+                            } else {
+                                format!("{} ({})", r.email, r.detail)
+                            }
+                        })
+                        .collect();
+                    if !missing.is_empty() {
+                        notes.push(format!("Missing encryption certificate/key: {}", missing.join(", ")));
+                    }
+                    prefs.set_composer_security_warning(notes.join(" · ").into());
+                }
+                Err(error) => {
+                    prefs.set_composer_security_ready(false);
+                    prefs.set_composer_security_warning(error.into());
+                }
+            }
+        })
+        .is_err()
+        {
+            abort.abort();
+        }
     }
 
     /// List the sender addresses matching `query` in the From picker, for an
@@ -4814,6 +5206,9 @@ mod tests {
             attachments: Vec::new(),
             request_read_receipt: false,
             importance: Default::default(),
+            security_protocol: None,
+            security_sign: None,
+            security_encrypt: None,
         };
         assert!(composers.show_review(draft.clone(), "Claude"));
         assert_eq!(open_windows(), 1);

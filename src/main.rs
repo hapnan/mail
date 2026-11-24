@@ -65,6 +65,7 @@ mod mail_work;
 mod mailto_links;
 mod memory;
 mod message_appearance;
+mod message_security;
 mod message_source;
 mod motion;
 mod move_picker;
@@ -6672,7 +6673,8 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
     #[cfg(desktop)]
     agents::register_settings(&app, &state, &runtime);
 
-    account_mail_preferences::register(&app, &state, &runtime);
+    account_mail_preferences::register(&app, &state, &runtime, platform.documents.clone());
+    message_security::install(&app, &state, &runtime, platform.documents.clone());
     auto_replies::register(&app, &state, &runtime, platform.external_urls.clone());
     let composers = composer::install(
         &app,

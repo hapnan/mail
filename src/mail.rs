@@ -252,6 +252,9 @@ pub struct ComposeMessage<'a> {
     /// The message asks for a read receipt.
     pub request_read_receipt: bool,
     pub importance: Importance,
+    pub security_protocol: Option<flectar_mail_core::mail_security::SecurityProtocol>,
+    pub security_sign: Option<bool>,
+    pub security_encrypt: Option<bool>,
 }
 
 /// The latest concrete message in a selected thread, with the addressing data
@@ -3477,6 +3480,9 @@ fn compose_args(
         attachments: message.attachments.to_vec(),
         request_read_receipt: message.request_read_receipt,
         importance: message.importance,
+        security_protocol: message.security_protocol,
+        security_sign: message.security_sign,
+        security_encrypt: message.security_encrypt,
     })
 }
 
@@ -5329,6 +5335,9 @@ mod tests {
             in_reply_to_header: None,
             request_read_receipt: false,
             importance: Importance::Normal,
+            security_protocol: None,
+            security_sign: None,
+            security_encrypt: None,
         };
         let draft = compose_args(message(), false).unwrap();
 
@@ -5357,6 +5366,9 @@ mod tests {
                 in_reply_to_header: None,
                 request_read_receipt: true,
                 importance: Importance::High,
+                security_protocol: None,
+                security_sign: None,
+                security_encrypt: None,
             },
             true,
         )
