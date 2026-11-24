@@ -4,6 +4,9 @@
 //! nothing online. The core checks the server name and the handshake
 //! signatures, and asks this for every TLS connection, mail and HTTP alike.
 
+use flectar_mail::flectar_mail_core::mail_security::smime::{
+    SmimePlatformTrust, use_smime_platform_trust,
+};
 use flectar_mail::flectar_mail_core::net::tls::{
     PlatformTrust, PlatformTrustError, use_platform_trust,
 };
@@ -103,6 +106,66 @@ impl PlatformTrust for AndroidTrust {
     }
 }
 
+impl SmimePlatformTrust for AndroidTrust {
+    fn verify_smime_chain(
+        &self,
+        chain_der: &[&[u8]],
+        extra_anchors_der: &[&[u8]],
+        epoch_seconds: i64,
+    ) -> Result<(), String> {
+        let chain_len =
+            i32::try_from(chain_der.len()).map_err(|_| "untrusted: too many certificates".to_owned())?;
+        let extra_len = i32::try_from(extra_anchors_der.len())
+            .map_err(|_| "untrusted: too many extra anchors".to_owned())?;
+        let mut env = self
+            .vm
+            .attach_current_thread()
+            .map_err(|error| format!("unavailable: attaching to Android: {error}"))?;
+        let verdict = env.with_local_frame(8, |env| -> jni::errors::Result<_> {
+            let chain_arr = env.new_object_array(chain_len, "[B", JObject::null())?;
+            for (index, cert) in (0..).zip(chain_der) {
+                let bytes = env.byte_array_from_slice(cert)?;
+                env.set_object_array_element(&chain_arr, index, &bytes)?;
+                env.delete_local_ref(bytes)?;
+            }
+            let extra_arr = env.new_object_array(extra_len, "[B", JObject::null())?;
+            for (index, cert) in (0..).zip(extra_anchors_der) {
+                let bytes = env.byte_array_from_slice(cert)?;
+                env.set_object_array_element(&extra_arr, index, &bytes)?;
+                env.delete_local_ref(bytes)?;
+            }
+            let result = env
+                .call_static_method(
+                    &self.class,
+                    "verifySmimeChain",
+                    "([[B[[BJ)Ljava/lang/String;",
+                    &[
+                        JValue::Object(&chain_arr),
+                        JValue::Object(&extra_arr),
+                        JValue::Long(epoch_seconds),
+                    ],
+                )?
+                .l()?;
+            if result.is_null() {
+                return Ok(None);
+            }
+            let text: String = env.get_string(&JString::from(result))?.into();
+            Ok(Some(text))
+        });
+        match verdict {
+            Ok(None) => Ok(()),
+            Ok(Some(refusal)) => Err(refusal),
+            Err(error) => {
+                if matches!(error, jni::errors::Error::JavaException) {
+                    let _ = env.exception_describe();
+                    let _ = env.exception_clear();
+                }
+                Err(format!("unavailable: {error}"))
+            }
+        }
+    }
+}
+
 /// SystemTrust.java's refusal, `kind: Android's reason`, as the core's.
 fn parse_refusal(refusal: &str) -> PlatformTrustError {
     let (kind, reason) = refusal.split_once(':').unwrap_or(("untrusted", refusal));
@@ -131,7 +194,9 @@ pub(super) fn install(env: &mut JNIEnv, context: &JObject) -> Result<(), String>
             let _ = env.exception_clear();
             format!("loading {SYSTEM_TRUST}: {error}")
         })?;
-    use_platform_trust(Arc::new(AndroidTrust { vm, class }));
+    let trust = Arc::new(AndroidTrust { vm, class });
+    use_platform_trust(trust.clone());
+    use_smime_platform_trust(trust);
     Ok(())
 }
 
