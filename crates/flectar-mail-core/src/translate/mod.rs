@@ -630,15 +630,22 @@ impl Core {
         message_id: i64,
         languages: ReaderLanguages,
     ) -> Result<TranslationOffer> {
-        let (settings, body) = self
+        let (settings, body, encrypted) = self
             .db
             .read(move |conn| {
+                let encrypted = repo::messages::detail(conn, message_id)
+                    .map(|detail| crate::agents::is_end_to_end_encrypted(&detail))
+                    .unwrap_or(false);
                 Ok((
                     repo::settings::get(conn)?.translation,
                     body(conn, message_id)?,
+                    encrypted,
                 ))
             })
             .await?;
+        if encrypted {
+            return Ok(TranslationOffer::default());
+        }
         let Some((_, text, html)) = body else {
             return Ok(TranslationOffer::default());
         };
@@ -657,6 +664,19 @@ impl Core {
         message_id: i64,
         languages: ReaderLanguages,
     ) -> Result<MessageTranslation> {
+        let encrypted = self
+            .db
+            .read(move |conn| {
+                let detail = repo::messages::detail(conn, message_id)?;
+                Ok(crate::agents::is_end_to_end_encrypted(&detail))
+            })
+            .await?;
+        if encrypted {
+            return Err(CoreError::Other(
+                "End-to-end encrypted messages cannot be sent to external translation services"
+                    .into(),
+            ));
+        }
         let (settings, service) = self.translation_setup().await?;
         let wanted = wanted_target(&settings, &languages);
         let targets = match &service {
