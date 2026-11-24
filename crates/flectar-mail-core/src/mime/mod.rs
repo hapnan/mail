@@ -110,9 +110,20 @@ impl MimePlan {
             .collect()
     }
 
-    /// The paperclip signal deliberately excludes embedded CID images.
+    /// The paperclip signal deliberately excludes embedded CID images and
+    /// detached cryptographic signatures (`smime.p7s`, `signature.asc`).
     pub fn has_file_attachments(&self) -> bool {
-        self.attachments.iter().any(|part| !part.is_inline)
+        self.attachments
+            .iter()
+            .any(|part| !part.is_inline && !is_crypto_signature_part(&part.mime_type))
+    }
+
+    /// The message carries an S/MIME or OpenPGP signed/encrypted part that
+    /// needs the exact raw RFC 5322 bytes for signature verification or decryption.
+    pub fn carries_crypto_content(&self) -> bool {
+        self.attachments
+            .iter()
+            .any(|part| part.message.is_none() && is_crypto_mime_part(&part.mime_type))
     }
 
     /// The message carries a read receipt's report (RFC 8098). The part is
@@ -2803,6 +2814,27 @@ pub fn is_disposition_report_part(mime_type: &str) -> bool {
     ]
     .iter()
     .any(|report| mime_type.eq_ignore_ascii_case(report))
+}
+
+/// Detached S/MIME or OpenPGP signature parts (`smime.p7s`, `signature.asc`)
+/// that represent message authentication rather than user file attachments.
+pub fn is_crypto_signature_part(mime_type: &str) -> bool {
+    let media = mime_type.split(';').next().unwrap_or("").trim();
+    media.eq_ignore_ascii_case("application/pkcs7-signature")
+        || media.eq_ignore_ascii_case("application/x-pkcs7-signature")
+        || media.eq_ignore_ascii_case("application/pgp-signature")
+}
+
+/// Any S/MIME or OpenPGP part type indicating that the message requires the
+/// exact raw RFC 5322 MIME bytes for verification or decryption.
+pub fn is_crypto_mime_part(mime_type: &str) -> bool {
+    let media = mime_type.split(';').next().unwrap_or("").trim();
+    is_crypto_signature_part(media)
+        || media.eq_ignore_ascii_case("application/pkcs7-mime")
+        || media.eq_ignore_ascii_case("application/x-pkcs7-mime")
+        || media.eq_ignore_ascii_case("application/pgp-encrypted")
+        || media.eq_ignore_ascii_case("multipart/signed")
+        || media.eq_ignore_ascii_case("multipart/encrypted")
 }
 
 /// Read a report part. The receipt's own fields stand in for what some
