@@ -64,6 +64,11 @@ sha2 = "0.10"
 url = "2"
 percent-encoding = "2"
 
+# S/MIME cryptography (CMS, X.509, PKCS#12); decoupled from TLS server-auth crates
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "alloc"] }
+flate2 = "1"
+zeroize = "1"
+
 # CalDAV (HTTP + multistatus XML); rustls keeps the no-native-TLS property
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "form", "json", "socks", "stream"] }
 quick-xml = { version = "0.42", features = ["encoding"] }
@@ -126,9 +131,9 @@ keyring = { version = "3", features = ["sync-secret-service", "apple-native", "w
 dbus-secret-service = "4"
 
 # connect_tcp turns off SYN resends for loopback connections and checks the
-# Windows build first.
+# Windows build first. S/MIME verifies certificate chains with CryptoAPI.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Wdk_System_SystemServices", "Win32_Networking_WinSock", "Win32_System_IO", "Win32_System_SystemInformation"] }
+windows-sys = { version = "0.61", features = ["Wdk_System_SystemServices", "Win32_Networking_WinSock", "Win32_Security_Cryptography", "Win32_System_IO", "Win32_System_SystemInformation"] }
 
 [target.'cfg(all(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"), not(target_env = "ohos")))'.dev-dependencies]
 dbus = "0.9"

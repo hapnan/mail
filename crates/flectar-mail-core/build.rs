@@ -59,6 +59,11 @@ fn main() {
         // asks for an online revocation check that refuses certificates
         // without an OCSP responder.
         platform_trust: { target_os = "android" },
+        // Dedicated S/MIME certificate trust backends (decoupled from TLS).
+        smime_cryptoapi: { windows },
+        smime_security_framework: { any(target_os = "macos", target_os = "ios") },
+        smime_android_trust: { target_os = "android" },
+        smime_system_bundle: { all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))) },
     }
 
     let workspace_env = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.env");
