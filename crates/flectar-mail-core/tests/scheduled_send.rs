@@ -74,6 +74,9 @@ async fn draft(core: &Core, account_id: i64) -> i64 {
         attachments: vec![],
         request_read_receipt: false,
         importance: Default::default(),
+        security_protocol: None,
+        security_sign: None,
+        security_encrypt: None,
     })
     .await
     .expect("save draft")

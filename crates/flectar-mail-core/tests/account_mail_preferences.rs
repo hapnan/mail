@@ -71,7 +71,7 @@ async fn signature_ownership_defaults_sanitization_and_persistence() {
 #[tokio::test]
 async fn protected_drafts_stay_local_and_queued_policy_cannot_downgrade() {
     use flectar_mail_core::{
-        mail_security::{MailSecurity, protect_draft},
+        mail_security::MailSecurity,
         models::{Address, SaveDraftArgs},
     };
     let temp = tempfile::tempdir().unwrap();
@@ -107,6 +107,9 @@ async fn protected_drafts_stay_local_and_queued_policy_cannot_downgrade() {
             attachments: vec![],
             request_read_receipt: false,
             importance: Default::default(),
+            security_protocol: None,
+            security_sign: None,
+            security_encrypt: None,
         })
         .await
         .unwrap();
@@ -132,13 +135,14 @@ async fn protected_drafts_stay_local_and_queued_policy_cannot_downgrade() {
         })
         .await
         .unwrap();
-    let result = protect_draft(
-        &core.db,
-        1,
-        draft,
-        b"From: alice@example.org\r\nContent-Type: text/plain\r\n\r\nPrivate".to_vec(),
-        vec![],
-    )
-    .await;
+    let result = core
+        .protect_draft(
+            1,
+            draft,
+            b"From: alice@example.org\r\nContent-Type: text/plain\r\n\r\nPrivate".to_vec(),
+            vec![],
+            vec![],
+        )
+        .await;
     assert!(result.is_err());
 }

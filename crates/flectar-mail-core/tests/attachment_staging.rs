@@ -46,6 +46,9 @@ fn draft_args(account_id: i64, atts: Vec<DraftAttachmentIn>) -> SaveDraftArgs {
         attachments: atts,
         request_read_receipt: false,
         importance: Default::default(),
+        security_protocol: None,
+        security_sign: None,
+        security_encrypt: None,
     }
 }
 

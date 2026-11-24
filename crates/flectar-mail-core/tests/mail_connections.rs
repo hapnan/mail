@@ -1590,6 +1590,9 @@ async fn smtp_sent_policy(provider: Provider, policy: SentCopyPolicy, expected_a
             attachments: Vec::new(),
             request_read_receipt: false,
             importance: Default::default(),
+            security_protocol: None,
+            security_sign: None,
+            security_encrypt: None,
         })
         .await
         .unwrap();

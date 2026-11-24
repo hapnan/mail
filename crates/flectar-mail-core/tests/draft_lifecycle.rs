@@ -52,6 +52,9 @@ fn args(attachment: Option<DraftAttachmentIn>) -> SaveDraftArgs {
         attachments: attachment.into_iter().collect(),
         request_read_receipt: false,
         importance: Default::default(),
+        security_protocol: None,
+        security_sign: None,
+        security_encrypt: None,
     }
 }
 

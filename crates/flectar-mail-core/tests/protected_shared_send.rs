@@ -240,6 +240,7 @@ async fn scheduled_signed_message(binary: String, fingerprint: String) {
                 sign_by_default: true,
                 require_encryption: false,
                 recipient_keys: BTreeMap::new(),
+                ..Default::default()
             },
         )
         .await
@@ -265,6 +266,9 @@ async fn scheduled_signed_message(binary: String, fingerprint: String) {
             attachments: vec![],
             request_read_receipt: false,
             importance: Default::default(),
+            security_protocol: None,
+            security_sign: None,
+            security_encrypt: None,
         })
         .await
         .unwrap();

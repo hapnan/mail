@@ -345,6 +345,9 @@ async fn a_pop3_account_downloads_files_and_sends_mail_on_this_device() {
             attachments: Vec::new(),
             request_read_receipt: false,
             importance: Default::default(),
+            security_protocol: None,
+            security_sign: None,
+            security_encrypt: None,
         })
         .await
         .unwrap();
@@ -407,6 +410,9 @@ async fn a_pop3_account_downloads_files_and_sends_mail_on_this_device() {
         attachments: Vec::new(),
         request_read_receipt: false,
         importance: Default::default(),
+        security_protocol: None,
+        security_sign: None,
+        security_encrypt: None,
     })
     .await
     .unwrap();
@@ -476,6 +482,9 @@ async fn send(core: &Core, account_id: i64, subject: &str) -> flectar_mail_core:
             attachments: Vec::new(),
             request_read_receipt: false,
             importance: Default::default(),
+            security_protocol: None,
+            security_sign: None,
+            security_encrypt: None,
         })
         .await?;
     let queued = core

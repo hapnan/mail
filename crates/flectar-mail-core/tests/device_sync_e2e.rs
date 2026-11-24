@@ -999,6 +999,9 @@ async fn a_scheduled_send_goes_out_from_one_device() {
             attachments: vec![],
             request_read_receipt: false,
             importance: Default::default(),
+            security_protocol: None,
+            security_sign: None,
+            security_encrypt: None,
         })
         .await
         .unwrap();
@@ -1178,6 +1181,9 @@ async fn an_imap_message_scheduled_on_one_device_waits_on_the_other() {
             attachments: vec![],
             request_read_receipt: false,
             importance: Default::default(),
+            security_protocol: None,
+            security_sign: None,
+            security_encrypt: None,
         })
         .await
         .unwrap();
@@ -1353,6 +1359,9 @@ async fn a_large_imap_message_waits_in_a_file_until_a_device_sends_it() {
             }],
             request_read_receipt: false,
             importance: Default::default(),
+            security_protocol: None,
+            security_sign: None,
+            security_encrypt: None,
         })
         .await
         .unwrap();
