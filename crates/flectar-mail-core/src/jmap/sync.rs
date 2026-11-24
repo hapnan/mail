@@ -52,12 +52,13 @@ const MAX_BODY_VALUE_BYTES: usize = 1024 * 1024;
 /// The header fields a body downloaded ahead of time reads, as the whole
 /// message would give them: whether its sender is verified, and how to
 /// unsubscribe.
-const BODY_HEADERS: [&str; 5] = [
+const BODY_HEADERS: [&str; 6] = [
     "From",
     "Authentication-Results",
     "List-Unsubscribe",
     "List-Unsubscribe-Post",
     "List-Id",
+    "Content-Type",
 ];
 
 pub(crate) fn spawn(
@@ -2294,10 +2295,22 @@ async fn store_bodies(
                 crate::mime::shows_in_body(media_type, part.content_disposition())
             })
         });
+        let raw_content_type = raw_header_block(email, &["Content-Type"]);
+        let is_crypto = raw_content_type
+            .as_deref()
+            .and_then(|block| block.split_once(':'))
+            .is_some_and(|(_, value)| crate::mime::is_crypto_mime_part(value))
+            || attachments.iter().any(|part| {
+                part.content_type()
+                    .is_some_and(crate::mime::is_crypto_mime_part)
+            });
         let text = if shows_message
-            || receipt
+            || (is_crypto
                 && u64::try_from(message.size)
-                    .is_ok_and(|size| size <= crate::sync::engine::WHOLE_RECEIPT_LIMIT)
+                    .is_ok_and(|size| size <= crate::sync::engine::WHOLE_CRYPTO_LIMIT))
+            || (receipt
+                && u64::try_from(message.size)
+                    .is_ok_and(|size| size <= crate::sync::engine::WHOLE_RECEIPT_LIMIT))
         {
             None
         } else {
@@ -2424,14 +2437,23 @@ async fn persist_bodies(ctx: &SyncCtx, account_id: i64, bodies: Vec<DownloadedBo
                     "UPDATE messages SET jmap_attachments_blob_id=?2 WHERE id=?1",
                     params![message_id, body.blob_id],
                 )?;
-                // The paperclip stays the server's call (RFC 8621 hasAttachment).
+                let has_file_attachments = if body.attachments.is_empty() {
+                    has_attachments
+                } else {
+                    body.attachments.iter().any(|part| {
+                        part.content_disposition() != Some("inline")
+                            && !part
+                                .content_type()
+                                .is_some_and(crate::mime::is_crypto_signature_part)
+                    })
+                };
                 repo::messages::store_body(
                     &tx,
                     message_id,
                     body.text.as_deref(),
                     body.html.as_deref(),
                     None,
-                    has_attachments,
+                    has_file_attachments,
                     Some(&body.snippet),
                 )?;
                 if let Some(headers) = &body.headers {
@@ -2990,12 +3012,18 @@ async fn persist_remote_draft(
     Ok(())
 }
 
+struct BuiltJmapDraft {
+    message_id: String,
+    protected: crate::mail_security::ProtectedOutgoing,
+    to_cc: Vec<Address>,
+}
+
 async fn build_draft_message(
     ctx: &SyncCtx,
     config: &AccountConfig,
     c: &ConnectedClient,
     draft_id: i64,
-) -> Result<(String, Vec<u8>)> {
+) -> Result<BuiltJmapDraft> {
     let (detail, reply_to, bcc, mut references, in_reply_to, stored_message_id, attachments) = ctx
         .db
         .read(move |conn| {
@@ -3128,18 +3156,26 @@ async fn build_draft_message(
         receipt_to: &receipt_to,
         importance,
     };
-    let security_recipients = outgoing
-        .to
-        .iter()
-        .chain(outgoing.cc)
-        .chain(outgoing.bcc)
-        .cloned()
-        .collect();
+    let to_cc: Vec<Address> = outgoing.to.iter().chain(outgoing.cc).cloned().collect();
+    let bcc_list: Vec<Address> = outgoing.bcc.to_vec();
     let (message_id, raw) = crate::mime::build_message_owned(outgoing)?;
-    let raw =
-        crate::mail_security::protect_draft(&ctx.db, config.id, draft_id, raw, security_recipients)
-            .await?;
-    if raw.len() > max_upload {
+    let protected = crate::mail_security::protect_draft(
+        &ctx.db,
+        &ctx.paths,
+        ctx.credentials.clone(),
+        config.id,
+        draft_id,
+        raw,
+        to_cc.clone(),
+        bcc_list,
+    )
+    .await?;
+    if protected.primary_raw.len() > max_upload
+        || protected
+            .bcc_deliveries
+            .iter()
+            .any(|del| del.raw.len() > max_upload)
+    {
         return Err(CoreError::Jmap(format!(
             "message exceeds the server or local upload limit of {} MiB",
             max_upload.div_ceil(1024 * 1024)
@@ -3156,7 +3192,11 @@ async fn build_draft_message(
             Ok(())
         })
         .await?;
-    Ok((message_id, raw))
+    Ok(BuiltJmapDraft {
+        message_id,
+        protected,
+        to_cc,
+    })
 }
 
 async fn save_draft_action(
@@ -3172,7 +3212,8 @@ async fn save_draft_action(
         .as_i64()
         .or(action.message_id)
         .ok_or_else(|| CoreError::Jmap("draft save has no draftId".into()))?;
-    let (message_id, raw) = build_draft_message(ctx, config, c, draft_id).await?;
+    let built = build_draft_message(ctx, config, c, draft_id).await?;
+    let (message_id, raw) = (built.message_id, built.protected.primary_raw);
     let asks_receipt = !ctx
         .db
         .read(move |conn| repo::messages::receipt_to(conn, draft_id))
@@ -3289,6 +3330,31 @@ pub(super) async fn send_action(
     let draft_id = action.payload["draftId"]
         .as_i64()
         .ok_or_else(|| CoreError::Jmap("send action has no draftId".into()))?;
+    let is_smime_split_bcc = {
+        let account_id = config.id;
+        ctx.db
+            .read(move |conn| {
+                let plan =
+                    crate::mail_security::resolve_draft_security_plan(conn, account_id, draft_id)?;
+                if plan.protocol != crate::mail_security::SecurityProtocol::Smime || !plan.encrypt {
+                    return Ok(false);
+                }
+                let bcc_json: String = conn
+                    .query_row(
+                        "SELECT bcc_json FROM messages WHERE id=?1 AND is_draft=1",
+                        params![draft_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or_else(|| "[]".into());
+                let bcc: Vec<Address> = serde_json::from_str(&bcc_json).unwrap_or_default();
+                Ok(!bcc.is_empty())
+            })
+            .await?
+    };
+    if is_smime_split_bcc {
+        return send_split_bcc_jmap(ctx, config, c, action, draft_id).await;
+    }
     let submission_accepted = action.payload["jmapSubmissionAccepted"]
         .as_bool()
         .unwrap_or(false);
@@ -3371,6 +3437,187 @@ pub(super) async fn send_action(
         mark_submission_accepted(ctx, action).await?;
     }
     ensure_submitted_email_state(c, &remote_email, &sent_mailbox).await?;
+
+    finish_sent_locally(ctx, config, draft_id).await
+}
+
+/// Split-Bcc S/MIME JMAP delivery:
+/// 1. Primary copy (`To + Cc + sender`) submitted with explicit JMAP `envelope`
+///    (`rcptTo = To + Cc`), or imported directly into `Sent` when Bcc-only.
+/// 2. Each Bcc envelope uploaded as a temporary Email and submitted with
+///    explicit `envelope` (`rcptTo = [bcc]`) and `onSuccessDestroyEmail`
+///    (RFC 8621 §7.5) so no duplicate copies linger in Drafts or Sent.
+///
+/// Progress is tracked durably in `pending_actions.payload` (`primarySent` / `sentBcc`).
+async fn send_split_bcc_jmap(
+    ctx: &SyncCtx,
+    config: &AccountConfig,
+    c: &ConnectedClient,
+    action: &repo::actions::PendingAction,
+    draft_id: i64,
+) -> Result<()> {
+    let built = build_draft_message(ctx, config, c, draft_id).await?;
+    let sent_mailbox =
+        ensure_role_mailbox(ctx, config.id, c, roles::SENT, "Sent", Role::Sent).await?;
+    let draft_mailbox =
+        ensure_role_mailbox(ctx, config.id, c, roles::DRAFTS, "Drafts", Role::Drafts).await?;
+    let (sender_email, identity_id) = draft_sending_identity(ctx, c, draft_id).await?;
+
+    let mut primary_sent = action.payload["primarySent"].as_bool().unwrap_or(false);
+    let mut sent_bcc: HashSet<String> = action.payload["sentBcc"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_ascii_lowercase))
+        .collect();
+
+    if !primary_sent {
+        let primary_wire = crate::mail_security::without_bcc(&built.protected.primary_raw)?;
+        let mut uploaded = c
+            .upload(primary_wire, "message/rfc822")
+            .await
+            .map_err(client::map_error)?;
+        let blob_id = uploaded.take_blob_id();
+
+        if built.to_cc.is_empty() {
+            // Bcc-only message: file the sender-decryptable primary copy directly into Sent.
+            let mut request = c.request();
+            let import = request
+                .import_email()
+                .account_id(&c.account_id)
+                .email(blob_id)
+                .mailbox_ids([sent_mailbox.clone()])
+                .keywords(["$seen"])
+                .received_at(now_ms() / 1000);
+            let create_id = import.create_id();
+            let _ = c
+                .send_single::<EmailImportResponse>(request)
+                .await
+                .map_err(client::map_error)?
+                .created(&create_id)
+                .map_err(client::map_error)?;
+        } else {
+            // Import to Drafts, then submit with explicit To + Cc envelope moving into Sent.
+            let mut import_req = c.request();
+            let import = import_req
+                .import_email()
+                .account_id(&c.account_id)
+                .email(blob_id)
+                .mailbox_ids([draft_mailbox.clone()])
+                .keywords(["$draft", "$seen"])
+                .received_at(now_ms() / 1000);
+            let import_cid = import.create_id();
+            let imported = c
+                .send_single::<EmailImportResponse>(import_req)
+                .await
+                .map_err(client::map_error)?
+                .created(&import_cid)
+                .map_err(client::map_error)?;
+            let remote_id = imported
+                .id()
+                .ok_or_else(|| CoreError::Jmap("Email/import returned no id".into()))?
+                .to_owned();
+
+            let mut sub_req = c.request();
+            let set = sub_req.set_email_submission().account_id(&c.account_id);
+            let rcpts: Vec<String> = built.to_cc.iter().map(|a| a.email.clone()).collect();
+            let sub_cid = set
+                .create()
+                .email_id(&remote_id)
+                .identity_id(identity_id.clone())
+                .envelope(sender_email.clone(), rcpts)
+                .create_id()
+                .unwrap_or_else(|| "c0".into());
+            set.arguments()
+                .on_success_update_email(&sub_cid)
+                .mailbox_ids([sent_mailbox.clone()])
+                .keyword("$draft", false)
+                .keyword("$seen", true);
+            let mut response = c
+                .send_single::<EmailSubmissionSetResponse>(sub_req)
+                .await
+                .map_err(map_submission_error)?;
+            if let Err(err) = response.created(&sub_cid) {
+                let _ = destroy_email_if_present(c, &remote_id).await;
+                return Err(map_submission_error(err));
+            }
+            let _ = ensure_submitted_email_state(c, &remote_id, &sent_mailbox).await;
+        }
+        primary_sent = true;
+        let action_id = action.id;
+        ctx.db
+            .write(move |conn| {
+                if let Some(mut cur) = repo::actions::get(conn, action_id)? {
+                    cur.payload["primarySent"] = serde_json::Value::Bool(true);
+                    repo::actions::set_payload(conn, action_id, &cur.payload)?;
+                }
+                Ok(())
+            })
+            .await?;
+    }
+
+    for bcc_del in &built.protected.bcc_deliveries {
+        let lower = bcc_del.recipient.email.trim().to_ascii_lowercase();
+        if sent_bcc.contains(&lower) {
+            continue;
+        }
+        let mut uploaded = c
+            .upload(bcc_del.raw.clone(), "message/rfc822")
+            .await
+            .map_err(client::map_error)?;
+        let blob_id = uploaded.take_blob_id();
+        let mut import_req = c.request();
+        let import = import_req
+            .import_email()
+            .account_id(&c.account_id)
+            .email(blob_id)
+            .mailbox_ids([draft_mailbox.clone()])
+            .keywords(["$draft", "$seen"])
+            .received_at(now_ms() / 1000);
+        let import_cid = import.create_id();
+        let imported = c
+            .send_single::<EmailImportResponse>(import_req)
+            .await
+            .map_err(client::map_error)?
+            .created(&import_cid)
+            .map_err(client::map_error)?;
+        let temp_email_id = imported
+            .id()
+            .ok_or_else(|| CoreError::Jmap("temporary Bcc Email/import returned no id".into()))?
+            .to_owned();
+
+        let mut sub_req = c.request();
+        let set = sub_req.set_email_submission().account_id(&c.account_id);
+        let sub_cid = set
+            .create()
+            .email_id(&temp_email_id)
+            .identity_id(identity_id.clone())
+            .envelope(sender_email.clone(), [bcc_del.recipient.email.clone()])
+            .create_id()
+            .unwrap_or_else(|| "c0".into());
+        set.arguments().on_success_destroy_email(&sub_cid);
+        let mut response = c
+            .send_single::<EmailSubmissionSetResponse>(sub_req)
+            .await
+            .map_err(map_submission_error)?;
+        if let Err(err) = response.created(&sub_cid) {
+            let _ = destroy_email_if_present(c, &temp_email_id).await;
+            return Err(map_submission_error(err));
+        }
+        sent_bcc.insert(lower);
+        let action_id = action.id;
+        let recorded: Vec<String> = sent_bcc.iter().cloned().collect();
+        ctx.db
+            .write(move |conn| {
+                if let Some(mut cur) = repo::actions::get(conn, action_id)? {
+                    cur.payload["primarySent"] = serde_json::Value::Bool(primary_sent);
+                    cur.payload["sentBcc"] = serde_json::json!(recorded);
+                    repo::actions::set_payload(conn, action_id, &cur.payload)?;
+                }
+                Ok(())
+            })
+            .await?;
+    }
 
     finish_sent_locally(ctx, config, draft_id).await
 }
