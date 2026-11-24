@@ -332,6 +332,52 @@ impl crate::Core {
         raw
     }
 
+    /// Ensure the complete raw RFC 5322 MIME of `message_id` is cached on disk
+    /// (`raw_path`) and return its bytes. Used by S/MIME and OpenPGP verification
+    /// when opening older or oversized messages that were not fetched whole
+    /// during background sync.
+    pub async fn ensure_original_cached(&self, message_id: i64) -> Result<Vec<u8>> {
+        let source = self
+            .db
+            .read(move |conn| Source::get(conn, message_id))
+            .await?
+            .ok_or_else(|| CoreError::NotFound("the message".into()))?;
+        if let Some(path) = source.full_original() {
+            return self
+                .read_original(
+                    source.account_id,
+                    message_id,
+                    path,
+                    crate::MAX_CACHED_MESSAGE_BYTES,
+                    "original message",
+                )
+                .await;
+        }
+        let mut run = Run::default();
+        let raw = self.original_bytes(&mut run, message_id, &source).await;
+        for source in run.imap.into_values() {
+            imap::logout(source.session).await;
+        }
+        let raw = raw?;
+        if raw.len() <= crate::MAX_CACHED_MESSAGE_BYTES {
+            let dir = self.paths.mail_dir(source.account_id);
+            tokio::fs::create_dir_all(&dir).await?;
+            let path = dir.join(format!("msg-{message_id}.eml"));
+            crate::file_io::write_atomic(&path, &raw, "cached original MIME").await?;
+            let path_string = path.to_string_lossy().into_owned();
+            self.db
+                .write(move |conn| {
+                    conn.execute(
+                        "UPDATE messages SET raw_path = COALESCE(raw_path, ?2) WHERE id = ?1",
+                        rusqlite::params![message_id, path_string],
+                    )?;
+                    Ok(())
+                })
+                .await?;
+        }
+        Ok(raw)
+    }
+
     async fn forwarded_original(
         &self,
         run: &mut Run,

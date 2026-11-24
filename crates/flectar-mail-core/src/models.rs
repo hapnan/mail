@@ -615,6 +615,12 @@ const fn push_default() -> bool {
 }
 
 impl AccountSettings {
+    /// Resolve the security policy for `sender_email` (falling back to legacy
+    /// account-wide OpenPGP fields if no per-identity entry is configured).
+    pub fn security_for(&self, sender_email: &str) -> crate::mail_security::IdentitySecurity {
+        self.security.for_identity(sender_email)
+    }
+
     /// Settings of a newly created account. Connection security has no
     /// default: every account records the modes it was configured with.
     pub fn new(connection: MailConnectionSettings) -> Self {
@@ -1098,9 +1104,11 @@ impl From<&AccountConfig> for PortableAccountConfig {
             smtp_port: config.smtp_port,
             settings: {
                 let mut settings = config.settings.clone();
-                // A proxy belongs to the network a device is on, so an
-                // account moving to another device leaves its own behind.
+                // A proxy and local OpenPGP/S/MIME private-key references belong
+                // to the device an account is on, so moving to another device
+                // leaves them behind instead of blocking sends with missing keys.
                 settings.connection.proxy = crate::net::proxy::AccountProxy::App;
+                settings.security = crate::mail_security::MailSecurity::default();
                 settings
             },
         }
@@ -2405,6 +2413,15 @@ pub struct SaveDraftArgs {
     /// How important the message says it is.
     #[serde(default)]
     pub importance: Importance,
+    /// Optional per-draft security protocol override (None = inherit sender identity default).
+    #[serde(default)]
+    pub security_protocol: Option<crate::mail_security::SecurityProtocol>,
+    /// Optional per-draft sign override (None = inherit sender identity default).
+    #[serde(default)]
+    pub security_sign: Option<bool>,
+    /// Optional per-draft encrypt override (None = inherit sender identity default).
+    #[serde(default)]
+    pub security_encrypt: Option<bool>,
 }
 
 /// How important a message's sender marked it, from its Importance or
