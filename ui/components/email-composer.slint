@@ -1,7 +1,9 @@
 import { AccountMailPreferences, SenderPickerRow } from "account-mail-preferences.slint";
 import { SenderPicker } from "sender-picker.slint";
 import { SettingsSelectRow } from "settings-components.slint";
-import { ScrollView, VerticalBox } from "std-widgets.slint";
+import { ScrollView, VerticalBox, HorizontalBox } from "std-widgets.slint";
+import { Button } from "button.slint";
+import { AppTheme } from "../design-system.slint";
 import { AccountRow, ComposeAttachment, ComposeLink, ComposeContact, ComposeEditorTile, EmailTemplateRow, SpellingLanguage } from "../models.slint";
 import { ComposerFromRow, ComposerHeader, ComposerRecipients, ComposerSubject } from "composer-fields.slint";
 import { ComposerAttachments, ComposerFooter, ComposerNotice, ComposerPhotos, ComposerToolbar, DiscardConfirmation, ImageAltEditor, ImageBar, ImageResizeFrame, LinkEditor, TranslateEditor } from "composer-actions.slint";
@@ -506,11 +508,157 @@ export component EmailComposer inherits Rectangle {
         if !root.signature-mode : SettingsSelectRow {
             compact: root.compact;
             title: @tr("Signature");
-            description: AccountMailPreferences.composer-security;
+            description: "";
             choices: AccountMailPreferences.composer-signature-names;
             selected-index: AccountMailPreferences.composer-signature-index;
             title-color: root.title-color; description-color: root.secondary-color;
             selected(index, value) => { if AccountMailPreferences.composer-preferences-ready { AccountMailPreferences.composer-signature(index); } }
+        }
+
+        if !root.signature-mode : VerticalBox {
+            padding-top: 2px;
+            padding-bottom: 4px;
+            padding-left: 0px;
+            padding-right: 0px;
+            spacing: 6px;
+
+            HorizontalBox {
+                padding: 0px;
+                spacing: 6px;
+                alignment: start;
+
+                Text {
+                    text: @tr("Security");
+                    color: root.title-color;
+                    font-size: TypeScale.secondary;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+
+                Button {
+                    height: root.compact ? 32px : 26px;
+                    min-width: 48px;
+                    text: @tr("Off");
+                    checkable: true;
+                    selected: AccountMailPreferences.composer-security-protocol == 0;
+                    clicked => { AccountMailPreferences.composer-security-changed(0, false, false); }
+                }
+
+                Button {
+                    height: root.compact ? 32px : 26px;
+                    min-width: 68px;
+                    text: "S/MIME";
+                    checkable: true;
+                    selected: AccountMailPreferences.composer-security-protocol == 1;
+                    clicked => {
+                        AccountMailPreferences.composer-security-changed(
+                            1,
+                            AccountMailPreferences.composer-security-protocol == 1 ? AccountMailPreferences.composer-security-sign : true,
+                            AccountMailPreferences.composer-security-protocol == 1 ? AccountMailPreferences.composer-security-encrypt : false,
+                        );
+                    }
+                }
+
+                Button {
+                    height: root.compact ? 32px : 26px;
+                    min-width: 78px;
+                    text: "OpenPGP";
+                    checkable: true;
+                    enabled: AccountMailPreferences.desktop-supported;
+                    selected: AccountMailPreferences.composer-security-protocol == 2;
+                    clicked => {
+                        AccountMailPreferences.composer-security-changed(
+                            2,
+                            AccountMailPreferences.composer-security-protocol == 2 ? AccountMailPreferences.composer-security-sign : true,
+                            AccountMailPreferences.composer-security-protocol == 2 ? AccountMailPreferences.composer-security-encrypt : false,
+                        );
+                    }
+                }
+
+                if AccountMailPreferences.composer-security-protocol != 0 : Button {
+                    height: root.compact ? 32px : 26px;
+                    min-width: 58px;
+                    text: @tr("Sign");
+                    checkable: true;
+                    selected: AccountMailPreferences.composer-security-sign;
+                    clicked => {
+                        AccountMailPreferences.composer-security-changed(
+                            AccountMailPreferences.composer-security-protocol,
+                            !AccountMailPreferences.composer-security-sign,
+                            AccountMailPreferences.composer-security-encrypt,
+                        );
+                    }
+                }
+
+                if AccountMailPreferences.composer-security-protocol != 0 : Button {
+                    height: root.compact ? 32px : 26px;
+                    min-width: 72px;
+                    text: @tr("Encrypt");
+                    checkable: true;
+                    selected: AccountMailPreferences.composer-security-encrypt;
+                    clicked => {
+                        AccountMailPreferences.composer-security-changed(
+                            AccountMailPreferences.composer-security-protocol,
+                            AccountMailPreferences.composer-security-sign,
+                            !AccountMailPreferences.composer-security-encrypt,
+                        );
+                    }
+                }
+            }
+
+            if AccountMailPreferences.composer-security != "" : Text {
+                min-height: self.preferred-height;
+                vertical-stretch: 0;
+                text: AccountMailPreferences.composer-security;
+                color: AccountMailPreferences.composer-security-ready ? root.secondary-color : (AppTheme.dark ? #fbbf24 : #b45309);
+                font-size: TypeScale.caption;
+                wrap: word-wrap;
+            }
+
+            if AccountMailPreferences.composer-security-warning != "" : Text {
+                min-height: self.preferred-height;
+                vertical-stretch: 0;
+                text: AccountMailPreferences.composer-security-warning;
+                color: AppTheme.dark ? #f87171 : #c8322b;
+                font-size: TypeScale.caption;
+                wrap: word-wrap;
+            }
+
+            if AccountMailPreferences.composer-decrypted-quote-warning : Rectangle {
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: AppTheme.dark ? #574118 : #f4d28b;
+                background: AppTheme.dark ? #2b2313 : #fff8eb;
+                VerticalBox {
+                    padding: 8px;
+                    spacing: 6px;
+                    Text {
+                        min-height: self.preferred-height;
+                        vertical-stretch: 0;
+                        text: @tr("This draft quotes decrypted content from an encrypted message. Remove the quoted text or keep encryption enabled to avoid sending it unencrypted.");
+                        color: AppTheme.heading;
+                        font-size: TypeScale.caption;
+                        wrap: word-wrap;
+                    }
+                    HorizontalBox {
+                        padding: 0px;
+                        spacing: 8px;
+                        alignment: start;
+                        Button {
+                            height: root.compact ? 32px : 26px;
+                            text: @tr("Remove quoted text");
+                            primary: true;
+                            clicked => { AccountMailPreferences.composer-strip-decrypted-quote(); }
+                        }
+                        Button {
+                            height: root.compact ? 32px : 26px;
+                            text: @tr("Allow unencrypted");
+                            destructive: true;
+                            clicked => { AccountMailPreferences.composer-confirm-plaintext-quote(); }
+                        }
+                    }
+                }
+            }
         }
         if !root.signature-mode : ComposerRecipients {
             open: root.open;
@@ -532,6 +680,10 @@ export component EmailComposer inherits Rectangle {
             }
             contact-selected(index) => {
                 root.to = root.select-contact(index, root.to);
+                AccountMailPreferences.composer-recipients-changed();
+            }
+            recipients-changed => {
+                AccountMailPreferences.composer-recipients-changed();
             }
         }
 

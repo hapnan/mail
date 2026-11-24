@@ -1,0 +1,314 @@
+import { VerticalBox, HorizontalBox } from "std-widgets.slint";
+import { AppTheme, LayoutMetrics } from "../design-system.slint";
+import { TypeScale } from "../typography.slint";
+import { Button } from "button.slint";
+
+// Unified end-to-end security indicator state for S/MIME and OpenPGP in the
+// reading pane (distinct from server-side DKIM/DMARC sender authentication).
+export global MessageSecurity {
+    in-out property <bool> visible: false;
+    in-out property <bool> busy: false;
+    in-out property <bool> expanded: false;
+    // "S/MIME" | "OpenPGP" | ""
+    in-out property <string> protocol;
+    // "ok" | "warning" | "error" | "locked" | "neutral"
+    in-out property <string> severity: "neutral";
+    in-out property <string> summary;
+    in-out property <string> encryption-text;
+    in-out property <string> signature-text;
+    in-out property <string> signer-name;
+    in-out property <string> signer-org;
+    in-out property <string> signer-email;
+    in-out property <string> issuer-name;
+    in-out property <string> fingerprint;
+    in-out property <string> validity-window;
+    in-out property <bool> from-matches: true;
+    in-out property <string> warning-text;
+    in-out property <bool> decrypted-inline: false;
+    in-out property <bool> can-decrypt: false;
+    in-out property <bool> can-export: false;
+    in-out property <int> certificate-id: -1;
+    in-out property <bool> can-trust: false;
+    in-out property <bool> can-distrust: false;
+    callback decrypt();
+    callback export-decrypted();
+    callback trust-certificate();
+    callback distrust-certificate();
+}
+
+export component MessageSecurityBar inherits Rectangle {
+    in property <bool> compact: false;
+    in property <color> text-color: AppTheme.secondary;
+
+    private property <color> tone-color:
+        MessageSecurity.severity == "ok" ? (AppTheme.dark ? #34d399 : #168053)
+        : MessageSecurity.severity == "warning" ? (AppTheme.dark ? #fbbf24 : #b45309)
+        : MessageSecurity.severity == "error" ? (AppTheme.dark ? #f87171 : #c8322b)
+        : AppTheme.accent;
+
+    private property <color> tint-background:
+        MessageSecurity.severity == "ok" ? (AppTheme.dark ? #142821 : #eefaf4)
+        : MessageSecurity.severity == "warning" ? (AppTheme.dark ? #2b2313 : #fff8eb)
+        : MessageSecurity.severity == "error" ? (AppTheme.dark ? #2c1718 : #fef2f2)
+        : AppTheme.surface-raised;
+
+    private property <color> tint-border:
+        MessageSecurity.severity == "ok" ? (AppTheme.dark ? #1f4d3b : #b7e4cc)
+        : MessageSecurity.severity == "warning" ? (AppTheme.dark ? #574118 : #f4d28b)
+        : MessageSecurity.severity == "error" ? (AppTheme.dark ? #632527 : #f3b8b5)
+        : AppTheme.border;
+
+    private property <image> tone-icon:
+        MessageSecurity.severity == "error" ? @image-url("../icons/lucide/outline/alert-circle.svg")
+        : MessageSecurity.severity == "warning" ? @image-url("../icons/lucide/outline/alert.svg")
+        : MessageSecurity.severity == "locked" ? @image-url("../icons/lucide/outline/lock.svg")
+        : @image-url("../icons/lucide/outline/shield.svg");
+
+    private property <length> button-height: root.compact ? 36px : 26px;
+
+    height: content.preferred-height;
+    border-radius: LayoutMetrics.corner-radius - 1px;
+    border-width: 1px;
+    border-color: root.tint-border;
+    background: root.tint-background;
+    accessible-role: groupbox;
+    accessible-label: MessageSecurity.summary;
+
+    content := VerticalBox {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 7px;
+        padding-bottom: 7px;
+        spacing: 8px;
+
+        HorizontalBox {
+            padding: 0px;
+            spacing: 8px;
+            alignment: start;
+
+            VerticalBox {
+                padding: 0px;
+                alignment: center;
+                Image {
+                    width: LayoutMetrics.icon-size;
+                    height: LayoutMetrics.icon-size;
+                    source: root.tone-icon;
+                    colorize: root.tone-color;
+                    image-fit: contain;
+                    accessible-role: none;
+                }
+            }
+
+            if MessageSecurity.protocol != "" : VerticalBox {
+                padding: 0px;
+                alignment: center;
+                Rectangle {
+                    height: 20px;
+                    width: proto-label.preferred-width + 12px;
+                    border-radius: 4px;
+                    border-width: 1px;
+                    border-color: root.tint-border;
+                    background: AppTheme.surface;
+                    proto-label := Text {
+                        text: MessageSecurity.protocol;
+                        color: root.tone-color;
+                        font-size: TypeScale.caption;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            Text {
+                text: MessageSecurity.busy ? @tr("Verifying message security…") : MessageSecurity.summary;
+                color: AppTheme.heading;
+                font-size: TypeScale.body;
+                font-weight: 500;
+                wrap: word-wrap;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                min-height: self.preferred-height;
+            }
+
+            if MessageSecurity.can-decrypt && !MessageSecurity.busy : VerticalBox {
+                padding: 0px;
+                alignment: center;
+                Button {
+                    width: max(84px, self.content-width);
+                    height: root.button-height;
+                    text: @tr("Decrypt");
+                    primary: true;
+                    accessible-id: "message-security-decrypt";
+                    clicked => { MessageSecurity.decrypt(); }
+                }
+            }
+
+            if !MessageSecurity.busy : VerticalBox {
+                padding: 0px;
+                alignment: center;
+                Button {
+                    width: max(82px, self.content-width);
+                    height: root.button-height;
+                    text: MessageSecurity.expanded ? @tr("Hide") : @tr("Details");
+                    has-icon: true;
+                    icon: MessageSecurity.expanded
+                        ? @image-url("../icons/lucide/outline/chevron-up.svg")
+                        : @image-url("../icons/lucide/outline/chevron-down.svg");
+                    accessible-id: "message-security-details";
+                    clicked => { MessageSecurity.expanded = !MessageSecurity.expanded; }
+                }
+            }
+        }
+
+        if MessageSecurity.expanded && !MessageSecurity.busy : VerticalBox {
+            padding-top: 6px;
+            padding-left: 2px;
+            padding-right: 2px;
+            padding-bottom: 2px;
+            spacing: 5px;
+
+            Rectangle {
+                height: 1px;
+                background: root.tint-border;
+            }
+
+            if MessageSecurity.encryption-text != "" : Text {
+                min-height: self.preferred-height;
+                vertical-stretch: 0;
+                text: @tr("Encryption: {}", MessageSecurity.encryption-text);
+                color: AppTheme.heading;
+                font-size: TypeScale.secondary;
+                wrap: word-wrap;
+            }
+
+            if MessageSecurity.signature-text != "" : Text {
+                min-height: self.preferred-height;
+                vertical-stretch: 0;
+                text: @tr("Signature: {}", MessageSecurity.signature-text);
+                color: AppTheme.heading;
+                font-size: TypeScale.secondary;
+                wrap: word-wrap;
+            }
+
+            if MessageSecurity.signer-name != "" || MessageSecurity.signer-email != "" : Text {
+                min-height: self.preferred-height;
+                vertical-stretch: 0;
+                text: MessageSecurity.signer-name != "" && MessageSecurity.signer-email != ""
+                    ? @tr("Signed by: {} <{}>", MessageSecurity.signer-name, MessageSecurity.signer-email)
+                    : MessageSecurity.signer-name != ""
+                        ? @tr("Signed by: {}", MessageSecurity.signer-name)
+                        : @tr("Signed by: {}", MessageSecurity.signer-email);
+                color: AppTheme.heading;
+                font-size: TypeScale.secondary;
+                wrap: word-wrap;
+            }
+
+            if MessageSecurity.signer-org != "" : Text {
+                min-height: self.preferred-height;
+                vertical-stretch: 0;
+                text: @tr("Organization: {}", MessageSecurity.signer-org);
+                color: root.text-color;
+                font-size: TypeScale.secondary;
+                wrap: word-wrap;
+            }
+
+            if MessageSecurity.issuer-name != "" : Text {
+                min-height: self.preferred-height;
+                vertical-stretch: 0;
+                text: @tr("Issued by: {}", MessageSecurity.issuer-name);
+                color: root.text-color;
+                font-size: TypeScale.secondary;
+                wrap: word-wrap;
+            }
+
+            if MessageSecurity.validity-window != "" : Text {
+                min-height: self.preferred-height;
+                vertical-stretch: 0;
+                text: @tr("Validity: {}", MessageSecurity.validity-window);
+                color: root.text-color;
+                font-size: TypeScale.secondary;
+                wrap: word-wrap;
+            }
+
+            if MessageSecurity.fingerprint != "" : Text {
+                min-height: self.preferred-height;
+                vertical-stretch: 0;
+                text: @tr("Fingerprint: {}", MessageSecurity.fingerprint);
+                color: root.text-color;
+                font-size: TypeScale.caption;
+                wrap: word-wrap;
+            }
+
+            if !MessageSecurity.from-matches : Text {
+                min-height: self.preferred-height;
+                vertical-stretch: 0;
+                text: @tr("Warning: the certificate or key does not match the From address of this message.");
+                color: root.tone-color;
+                font-size: TypeScale.secondary;
+                font-weight: 600;
+                wrap: word-wrap;
+            }
+
+            if MessageSecurity.warning-text != "" : Text {
+                min-height: self.preferred-height;
+                vertical-stretch: 0;
+                text: MessageSecurity.warning-text;
+                color: root.tone-color;
+                font-size: TypeScale.secondary;
+                wrap: word-wrap;
+            }
+
+            Text {
+                min-height: self.preferred-height;
+                vertical-stretch: 0;
+                text: @tr("Subject and sender/recipient headers are outside end-to-end encryption and signatures.");
+                color: root.text-color;
+                font-size: TypeScale.caption;
+                wrap: word-wrap;
+            }
+
+            if MessageSecurity.decrypted-inline : Text {
+                min-height: self.preferred-height;
+                vertical-stretch: 0;
+                text: @tr("Decrypted in memory only. Remote images are blocked and decrypted content is not saved to search or disk.");
+                color: root.text-color;
+                font-size: TypeScale.caption;
+                wrap: word-wrap;
+            }
+
+            if MessageSecurity.can-export || MessageSecurity.can-trust || MessageSecurity.can-distrust : HorizontalBox {
+                padding-top: 4px;
+                padding-left: 0px;
+                padding-right: 0px;
+                padding-bottom: 0px;
+                spacing: 8px;
+                alignment: start;
+
+                if MessageSecurity.can-export : Button {
+                    width: max(140px, self.content-width);
+                    height: root.button-height;
+                    text: @tr("Export decrypted .eml");
+                    has-icon: true;
+                    icon: @image-url("../icons/lucide/outline/download.svg");
+                    clicked => { MessageSecurity.export-decrypted(); }
+                }
+
+                if MessageSecurity.can-trust : Button {
+                    width: max(120px, self.content-width);
+                    height: root.button-height;
+                    text: @tr("Trust certificate");
+                    clicked => { MessageSecurity.trust-certificate(); }
+                }
+
+                if MessageSecurity.can-distrust : Button {
+                    width: max(130px, self.content-width);
+                    height: root.button-height;
+                    text: @tr("Distrust certificate");
+                    destructive: true;
+                    clicked => { MessageSecurity.distrust-certificate(); }
+                }
+            }
+        }
+    }
+}

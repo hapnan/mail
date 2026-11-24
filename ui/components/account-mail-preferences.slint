@@ -10,6 +10,22 @@ import { FocusVisibleScope } from "focus-visible-scope.slint";
 
 export struct SignatureChoice { id: string, name: string, text: string }
 export struct SenderIdentityChoice { email: string, label: string }
+export struct SmimeCertRow {
+    id: int,
+    subject-cn: string,
+    subject-org: string,
+    emails: string,
+    issuer-cn: string,
+    fingerprint-short: string,
+    validity: string,
+    // "personal" | "recipient" | "ca"
+    kind: string,
+    // "trusted" | "distrusted" | "default"
+    trust: string,
+    can-sign: bool,
+    can-encrypt: bool,
+    expired: bool,
+}
 export struct SenderIdentityRow {
     email: string,
     name: string,
@@ -43,6 +59,31 @@ export global AccountMailPreferences {
     in-out property <bool> encrypt: false;
     in-out property <string> recipient-keys;
     in-out property <string> key-inventory;
+    // Unified Security tab state (per sender identity, S/MIME & OpenPGP).
+    in-out property <[string]> security-identity-names;
+    in-out property <int> security-identity-index: 0;
+    // 0 = Off, 1 = S/MIME, 2 = OpenPGP
+    in-out property <int> security-protocol-index: 0;
+    in-out property <[string]> smime-signing-cert-names;
+    in-out property <int> smime-signing-cert-index: 0;
+    in-out property <[string]> smime-encryption-cert-names;
+    in-out property <int> smime-encryption-cert-index: 0;
+    in-out property <[SmimeCertRow]> smime-personal-certs;
+    in-out property <[SmimeCertRow]> smime-recipient-certs;
+    in-out property <[SmimeCertRow]> smime-ca-certs;
+    in-out property <bool> pkcs12-prompt-open: false;
+    in-out property <string> pkcs12-filename;
+    in-out property <string> pkcs12-password;
+    in-out property <string> pkcs12-error;
+    callback security-identity-changed(int);
+    callback security-protocol-changed(int);
+    callback smime-import-pkcs12-pick();
+    callback smime-import-pkcs12-submit();
+    callback smime-import-pkcs12-cancel();
+    callback smime-import-recipient-cert();
+    callback smime-import-ca-cert();
+    callback smime-trust-cert(int, string);
+    callback smime-delete-cert(int);
     in-out property <string> status;
     in-out property <bool> busy: false;
     in-out property <bool> desktop-supported: true;
@@ -95,6 +136,18 @@ export global AccountMailPreferences {
     in-out property <[string]> composer-signature-names;
     in-out property <int> composer-signature-index: 0;
     in-out property <string> composer-security;
+    // Unified composer security controls (mirrored in popout windows).
+    // 0 = Off, 1 = S/MIME, 2 = OpenPGP
+    in-out property <int> composer-security-protocol: 0;
+    in-out property <bool> composer-security-sign: false;
+    in-out property <bool> composer-security-encrypt: false;
+    in-out property <bool> composer-security-ready: true;
+    in-out property <string> composer-security-warning;
+    in-out property <bool> composer-decrypted-quote-warning: false;
+    callback composer-security-changed(int, bool, bool);
+    callback composer-recipients-changed();
+    callback composer-strip-decrypted-quote();
+    callback composer-confirm-plaintext-quote();
     in-out property <bool> composer-preferences-ready: false;
     in-out property <[SenderIdentityChoice]> composer-sender-identities;
     in-out property <[string]> composer-sender-names;
@@ -278,7 +331,7 @@ component CopiesFields inherits GridLayout {
 export component AccountMailPreferencesPanel inherits Rectangle {
     in property <[AccountRow]> accounts;
     in property <bool> compact: false;
-    // "signatures", "openpgp" or "replies".
+    // "signatures", "security" or "replies".
     in-out property <string> tab: "signatures";
     background: AppTheme.surface;
     border-radius: 10px;
@@ -316,8 +369,8 @@ export component AccountMailPreferencesPanel inherits Rectangle {
     }
     content := VerticalBox {
         padding: 20px; spacing: 12px; alignment: start;
-        Text { min-height: self.preferred-height; vertical-stretch: 0; text: @tr("Sender identities, signatures, OpenPGP & automatic replies"); color: AppTheme.heading; font-size: TypeScale.subtitle; font-weight: 700; wrap: word-wrap; }
-        Text { min-height: self.preferred-height; vertical-stretch: 0; text: @tr("Choose an account to manage its sender identity, signature, message protection and automatic replies."); color: AppTheme.secondary; wrap: word-wrap; }
+        Text { min-height: self.preferred-height; vertical-stretch: 0; text: @tr("Sender identities, signatures, security & automatic replies"); color: AppTheme.heading; font-size: TypeScale.subtitle; font-weight: 700; wrap: word-wrap; }
+        Text { min-height: self.preferred-height; vertical-stretch: 0; text: @tr("Choose an account to manage its sender identity, signature, message security and automatic replies."); color: AppTheme.secondary; wrap: word-wrap; }
         for account in root.accounts : Button {
             text: account.email;
             primary: AccountMailPreferences.account-id == account.id;
@@ -329,7 +382,7 @@ export component AccountMailPreferencesPanel inherits Rectangle {
             Text { min-height: self.preferred-height; vertical-stretch: 0; text: AccountMailPreferences.account-label; color: AppTheme.heading; font-weight: 600; overflow: elide; }
             HorizontalBox {
                 Button { text: @tr("Signatures"); primary: root.tab == "signatures"; clicked => { root.tab = "signatures"; } }
-                Button { text: @tr("OpenPGP"); primary: root.tab == "openpgp"; clicked => { root.tab = "openpgp"; } }
+                Button { text: @tr("Security"); primary: root.tab == "security"; clicked => { root.tab = "security"; } }
                 Button { text: @tr("Automatic replies"); primary: root.tab == "replies"; clicked => { root.tab = "replies"; } }
             }
             if root.tab == "signatures" : VerticalBox {
@@ -567,61 +620,262 @@ export component AccountMailPreferencesPanel inherits Rectangle {
                     }
                 }
             }
-            if root.tab == "openpgp" : VerticalBox {
-                spacing: 10px;
-                Text { min-height: self.preferred-height; vertical-stretch: 0; text: @tr("OpenPGP protects message bodies and attachments. Digital signatures let recipients check who signed a message."); color: AppTheme.secondary; wrap: word-wrap; }
-                Text { min-height: self.preferred-height; vertical-stretch: 0; text: AccountMailPreferences.desktop-supported ? @tr("Uses installed GnuPG 2.x and its secure key storage. Passphrases are entered in GnuPG's unlock dialog.") : @tr("OpenPGP is unavailable on this mobile build. Protected accounts cannot send without a supported encryption engine."); color: AppTheme.secondary; wrap: word-wrap; }
-                Button { text: @tr("Create a new key"); enabled: !AccountMailPreferences.busy && AccountMailPreferences.desktop-supported; clicked => { AccountMailPreferences.key-action("generate"); } }
-                Text { min-height: self.preferred-height; vertical-stretch: 0; text: @tr("New keys expire in two years. GnuPG asks you to protect the private key with a passphrase."); color: AppTheme.secondary; wrap: word-wrap; }
-                LineEdit { text <=> AccountMailPreferences.fingerprint; input-label: @tr("Your full OpenPGP fingerprint"); placeholder-text: @tr("Your full OpenPGP key fingerprint"); enabled: !AccountMailPreferences.busy && AccountMailPreferences.desktop-supported; }
-                SettingsSwitchRow {
-                    title: @tr("Digitally sign messages"); description: @tr("Proves possession of your private key; does not encrypt the message.");
-                    compact: root.compact; checked <=> AccountMailPreferences.sign; enabled: !AccountMailPreferences.busy && AccountMailPreferences.desktop-supported; toggled(value) => { AccountMailPreferences.sign = value; }
-                    title-color: AppTheme.heading; description-color: AppTheme.secondary;
+            if root.tab == "security" : VerticalBox {
+                spacing: 12px;
+                Text { min-height: self.preferred-height; vertical-stretch: 0; text: @tr("Protect outgoing messages per sender identity with built-in S/MIME or desktop OpenPGP (GnuPG)."); color: AppTheme.secondary; wrap: word-wrap; }
+
+                if AccountMailPreferences.security-identity-names.length > 0 : SettingsSelectRow {
+                    compact: root.compact;
+                    title: @tr("Sender identity");
+                    description: @tr("Choose which sender address these security defaults apply to.");
+                    choices: AccountMailPreferences.security-identity-names;
+                    selected-index <=> AccountMailPreferences.security-identity-index;
+                    title-color: AppTheme.heading;
+                    description-color: AppTheme.secondary;
+                    selected(index, value) => {
+                        AccountMailPreferences.security-identity-index = index;
+                        AccountMailPreferences.security-identity-changed(index);
+                    }
                 }
-                SettingsSwitchRow {
-                    title: @tr("Require encryption"); description: @tr("Blocks sending unless every recipient has a verified, usable key.");
-                    compact: root.compact; checked <=> AccountMailPreferences.encrypt; enabled: !AccountMailPreferences.busy && AccountMailPreferences.desktop-supported; toggled(value) => { AccountMailPreferences.encrypt = value; }
-                    title-color: AppTheme.heading; description-color: AppTheme.secondary;
+
+                SettingsSelectRow {
+                    compact: root.compact;
+                    title: @tr("Security protocol");
+                    description: @tr("S/MIME works on desktop and mobile with X.509 certificates. OpenPGP uses installed GnuPG 2.x on desktop.");
+                    choices: [@tr("Off"), "S/MIME", "OpenPGP"];
+                    selected-index <=> AccountMailPreferences.security-protocol-index;
+                    title-color: AppTheme.heading;
+                    description-color: AppTheme.secondary;
+                    selected(index, value) => {
+                        AccountMailPreferences.security-protocol-index = index;
+                        AccountMailPreferences.security-protocol-changed(index);
+                    }
                 }
-                Text { min-height: self.preferred-height; vertical-stretch: 0; text: @tr("Verified recipient keys"); color: AppTheme.heading; font-weight: 600; }
-                Text { min-height: self.preferred-height; vertical-stretch: 0; text: @tr("Compare fingerprints with recipients through a separate trusted channel, then enter one email=fingerprint per line. Importing a key alone does not verify it."); color: AppTheme.secondary; wrap: word-wrap; }
-                TextEdit { wrap: word-wrap; height: 130px; text <=> AccountMailPreferences.recipient-keys; placeholder-text: @tr("person@example.org=FULL_FINGERPRINT"); enabled: !AccountMailPreferences.busy; }
-                Button { text: @tr("Save OpenPGP settings"); primary: true; enabled: !AccountMailPreferences.busy; clicked => { AccountMailPreferences.save-security(); } }
+
+                if AccountMailPreferences.security-protocol-index == 1 : VerticalBox {
+                    padding: 0px;
+                    spacing: 10px;
+                    Text { min-height: self.preferred-height; vertical-stretch: 0; text: @tr("Built-in S/MIME verifies and decrypts messages in memory and encrypts each Bcc recipient separately."); color: AppTheme.secondary; wrap: word-wrap; }
+                    if AccountMailPreferences.smime-signing-cert-names.length > 0 : SettingsSelectRow {
+                        compact: root.compact;
+                        title: @tr("Personal signing certificate");
+                        description: @tr("Import a .p12 or .pfx certificate below to sign and decrypt S/MIME mail.");
+                        choices: AccountMailPreferences.smime-signing-cert-names;
+                        selected-index <=> AccountMailPreferences.smime-signing-cert-index;
+                        title-color: AppTheme.heading;
+                        description-color: AppTheme.secondary;
+                        selected(index, value) => { AccountMailPreferences.smime-signing-cert-index = index; }
+                    }
+                    if AccountMailPreferences.smime-encryption-cert-names.length > 0 : SettingsSelectRow {
+                        compact: root.compact;
+                        title: @tr("Separate encryption certificate (optional)");
+                        description: @tr("Only needed if your organization issues separate signing and encryption certificates.");
+                        choices: AccountMailPreferences.smime-encryption-cert-names;
+                        selected-index <=> AccountMailPreferences.smime-encryption-cert-index;
+                        title-color: AppTheme.heading;
+                        description-color: AppTheme.secondary;
+                        selected(index, value) => { AccountMailPreferences.smime-encryption-cert-index = index; }
+                    }
+                    SettingsSwitchRow {
+                        title: @tr("Digitally sign messages");
+                        description: @tr("Attaches an S/MIME signature proving sender identity; does not encrypt the body.");
+                        compact: root.compact;
+                        checked <=> AccountMailPreferences.sign;
+                        enabled: !AccountMailPreferences.busy;
+                        toggled(value) => { AccountMailPreferences.sign = value; }
+                        title-color: AppTheme.heading;
+                        description-color: AppTheme.secondary;
+                    }
+                    SettingsSwitchRow {
+                        title: @tr("Require encryption");
+                        description: @tr("Blocks sending unless every To, Cc and Bcc recipient has a valid S/MIME certificate.");
+                        compact: root.compact;
+                        checked <=> AccountMailPreferences.encrypt;
+                        enabled: !AccountMailPreferences.busy;
+                        toggled(value) => { AccountMailPreferences.encrypt = value; }
+                        title-color: AppTheme.heading;
+                        description-color: AppTheme.secondary;
+                    }
+                }
+
+                if AccountMailPreferences.security-protocol-index == 2 : VerticalBox {
+                    padding: 0px;
+                    spacing: 10px;
+                    Text { min-height: self.preferred-height; vertical-stretch: 0; text: AccountMailPreferences.desktop-supported ? @tr("Uses installed GnuPG 2.x and its secure key storage. Passphrases are entered in GnuPG's unlock dialog.") : @tr("OpenPGP is unavailable on this mobile build. Use S/MIME for mobile end-to-end security."); color: AppTheme.secondary; wrap: word-wrap; }
+                    Button { text: @tr("Create a new key"); enabled: !AccountMailPreferences.busy && AccountMailPreferences.desktop-supported; clicked => { AccountMailPreferences.key-action("generate"); } }
+                    Text { min-height: self.preferred-height; vertical-stretch: 0; text: @tr("New keys expire in two years. GnuPG asks you to protect the private key with a passphrase."); color: AppTheme.secondary; wrap: word-wrap; }
+                    LineEdit { text <=> AccountMailPreferences.fingerprint; input-label: @tr("Your full OpenPGP fingerprint"); placeholder-text: @tr("Your full OpenPGP key fingerprint"); enabled: !AccountMailPreferences.busy && AccountMailPreferences.desktop-supported; }
+                    SettingsSwitchRow {
+                        title: @tr("Digitally sign messages"); description: @tr("Proves possession of your private key; does not encrypt the message.");
+                        compact: root.compact; checked <=> AccountMailPreferences.sign; enabled: !AccountMailPreferences.busy && AccountMailPreferences.desktop-supported; toggled(value) => { AccountMailPreferences.sign = value; }
+                        title-color: AppTheme.heading; description-color: AppTheme.secondary;
+                    }
+                    SettingsSwitchRow {
+                        title: @tr("Require encryption"); description: @tr("Blocks sending unless every recipient has a verified, usable key.");
+                        compact: root.compact; checked <=> AccountMailPreferences.encrypt; enabled: !AccountMailPreferences.busy && AccountMailPreferences.desktop-supported; toggled(value) => { AccountMailPreferences.encrypt = value; }
+                        title-color: AppTheme.heading; description-color: AppTheme.secondary;
+                    }
+                    Text { min-height: self.preferred-height; vertical-stretch: 0; text: @tr("Verified recipient keys"); color: AppTheme.heading; font-weight: 600; }
+                    Text { min-height: self.preferred-height; vertical-stretch: 0; text: @tr("Compare fingerprints with recipients through a separate trusted channel, then enter one email=fingerprint per line. Importing a key alone does not verify it."); color: AppTheme.secondary; wrap: word-wrap; }
+                    TextEdit { wrap: word-wrap; height: 120px; text <=> AccountMailPreferences.recipient-keys; placeholder-text: @tr("person@example.org=FULL_FINGERPRINT"); enabled: !AccountMailPreferences.busy; }
+                    if !root.compact : HorizontalBox {
+                        padding: 0px; spacing: 8px;
+                        Button { text: @tr("Import key"); enabled: !AccountMailPreferences.busy && AccountMailPreferences.desktop-supported; clicked => { AccountMailPreferences.key-action("import"); } }
+                        Button { text: @tr("Export public key"); enabled: !AccountMailPreferences.busy && AccountMailPreferences.desktop-supported; clicked => { AccountMailPreferences.key-action("export"); } }
+                        Button { text: @tr("Show keys"); enabled: !AccountMailPreferences.busy && AccountMailPreferences.desktop-supported; clicked => { AccountMailPreferences.key-action("list"); } }
+                    }
+                    if root.compact : VerticalBox {
+                        padding: 0px; spacing: 8px;
+                        Button { text: @tr("Import key"); enabled: !AccountMailPreferences.busy && AccountMailPreferences.desktop-supported; clicked => { AccountMailPreferences.key-action("import"); } }
+                        Button { text: @tr("Export public key"); enabled: !AccountMailPreferences.busy && AccountMailPreferences.desktop-supported; clicked => { AccountMailPreferences.key-action("export"); } }
+                        Button { text: @tr("Show keys"); enabled: !AccountMailPreferences.busy && AccountMailPreferences.desktop-supported; clicked => { AccountMailPreferences.key-action("list"); } }
+                    }
+                    if AccountMailPreferences.key-inventory != "" : TextEdit { wrap: word-wrap; height: 150px; read-only: true; text: AccountMailPreferences.key-inventory; }
+                    Text { min-height: self.preferred-height; vertical-stretch: 0; text: @tr("Manage expiry, revocation and private-key backups in GnuPG. Only public keys are exported here."); color: AppTheme.secondary; wrap: word-wrap; }
+                }
+
+                Button { text: @tr("Save security settings"); primary: true; enabled: !AccountMailPreferences.busy; clicked => { AccountMailPreferences.save-security(); } }
+
+                Rectangle { height: 1px; background: AppTheme.border-subtle; }
+
+                // S/MIME Certificate Manager (available on all platforms).
+                Text { min-height: self.preferred-height; vertical-stretch: 0; text: @tr("S/MIME certificates"); color: AppTheme.heading; font-size: TypeScale.subtitle; font-weight: 600; }
+                Text { min-height: self.preferred-height; vertical-stretch: 0; text: @tr("Import your personal .p12 or .pfx certificate to sign and decrypt S/MIME mail. Recipients' certificates are also collected automatically from verified signed messages."); color: AppTheme.secondary; wrap: word-wrap; }
+
                 if !root.compact : HorizontalBox {
-                    Button { text: @tr("Import key"); enabled: !AccountMailPreferences.busy && AccountMailPreferences.desktop-supported; clicked => { AccountMailPreferences.key-action("import"); } }
-                    Button { text: @tr("Export public key"); enabled: !AccountMailPreferences.busy && AccountMailPreferences.desktop-supported; clicked => { AccountMailPreferences.key-action("export"); } }
-                    Button { text: @tr("Show keys"); enabled: !AccountMailPreferences.busy && AccountMailPreferences.desktop-supported; clicked => { AccountMailPreferences.key-action("list"); } }
+                    padding: 0px; spacing: 8px;
+                    Button { text: @tr("Import personal (.p12 / .pfx)"); primary: true; enabled: !AccountMailPreferences.busy; clicked => { AccountMailPreferences.smime-import-pkcs12-pick(); } }
+                    Button { text: @tr("Import recipient certificate"); enabled: !AccountMailPreferences.busy; clicked => { AccountMailPreferences.smime-import-recipient-cert(); } }
+                    Button { text: @tr("Import CA certificate"); enabled: !AccountMailPreferences.busy; clicked => { AccountMailPreferences.smime-import-ca-cert(); } }
                 }
                 if root.compact : VerticalBox {
-                    spacing: 8px;
-                    Button { text: @tr("Import key"); enabled: !AccountMailPreferences.busy && AccountMailPreferences.desktop-supported; clicked => { AccountMailPreferences.key-action("import"); } }
-                    Button { text: @tr("Export public key"); enabled: !AccountMailPreferences.busy && AccountMailPreferences.desktop-supported; clicked => { AccountMailPreferences.key-action("export"); } }
-                    Button { text: @tr("Show keys"); enabled: !AccountMailPreferences.busy && AccountMailPreferences.desktop-supported; clicked => { AccountMailPreferences.key-action("list"); } }
+                    padding: 0px; spacing: 8px;
+                    Button { text: @tr("Import personal (.p12 / .pfx)"); primary: true; enabled: !AccountMailPreferences.busy; clicked => { AccountMailPreferences.smime-import-pkcs12-pick(); } }
+                    Button { text: @tr("Import recipient certificate"); enabled: !AccountMailPreferences.busy; clicked => { AccountMailPreferences.smime-import-recipient-cert(); } }
+                    Button { text: @tr("Import CA certificate"); enabled: !AccountMailPreferences.busy; clicked => { AccountMailPreferences.smime-import-ca-cert(); } }
                 }
-                Button { text: @tr("Open message file (.eml)"); enabled: !AccountMailPreferences.busy && AccountMailPreferences.desktop-supported; clicked => { AccountMailPreferences.key-action("open"); } }
-                if AccountMailPreferences.key-inventory != "" : TextEdit { wrap: word-wrap; height: 150px; read-only: true; text: AccountMailPreferences.key-inventory; }
-                Text { min-height: self.preferred-height; vertical-stretch: 0; text: @tr("Manage expiry, revocation and private-key backups in GnuPG. Only public keys are exported here."); color: AppTheme.secondary; wrap: word-wrap; }
-                Text { min-height: self.preferred-height; vertical-stretch: 0; text: @tr("Subjects and addresses remain visible. Protected drafts stay on this device. Existing server drafts are not retroactively protected. S/MIME certificates are not supported."); color: AppTheme.secondary; wrap: word-wrap; }
+
+                if AccountMailPreferences.pkcs12-prompt-open : Rectangle {
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: AppTheme.accent;
+                    background: AppTheme.surface-raised;
+                    VerticalBox {
+                        padding: 12px; spacing: 8px;
+                        Text { min-height: self.preferred-height; vertical-stretch: 0; text: @tr("Unlock certificate file: {}", AccountMailPreferences.pkcs12-filename); color: AppTheme.heading; font-weight: 600; wrap: word-wrap; }
+                        LineEdit {
+                            text <=> AccountMailPreferences.pkcs12-password;
+                            input-type: InputType.password;
+                            input-label: @tr("Certificate passphrase");
+                            placeholder-text: @tr("Enter passphrase (leave blank if none)");
+                            enabled: !AccountMailPreferences.busy;
+                            accepted => { AccountMailPreferences.smime-import-pkcs12-submit(); }
+                        }
+                        if AccountMailPreferences.pkcs12-error != "" : Text {
+                            min-height: self.preferred-height; vertical-stretch: 0;
+                            text: AccountMailPreferences.pkcs12-error;
+                            color: AppTheme.destructive;
+                            wrap: word-wrap;
+                        }
+                        HorizontalBox {
+                            padding: 0px; spacing: 8px; alignment: start;
+                            Button { text: @tr("Import"); primary: true; enabled: !AccountMailPreferences.busy; clicked => { AccountMailPreferences.smime-import-pkcs12-submit(); } }
+                            Button { text: @tr("Cancel"); enabled: !AccountMailPreferences.busy; clicked => { AccountMailPreferences.smime-import-pkcs12-cancel(); } }
+                        }
+                    }
+                }
+
+                Text { min-height: self.preferred-height; vertical-stretch: 0; text: @tr("Personal certificates"); color: AppTheme.heading; font-weight: 600; }
+                if AccountMailPreferences.smime-personal-certs.length == 0 : Text {
+                    min-height: self.preferred-height; vertical-stretch: 0;
+                    text: @tr("No personal S/MIME certificates imported yet.");
+                    color: AppTheme.secondary;
+                }
+                for cert in AccountMailPreferences.smime-personal-certs : Rectangle {
+                    border-radius: 6px; border-width: 1px; border-color: AppTheme.border-subtle; background: AppTheme.surface-raised;
+                    VerticalBox {
+                        padding: 10px; spacing: 4px;
+                        Text { min-height: self.preferred-height; vertical-stretch: 0; text: cert.subject-cn != "" ? cert.subject-cn : cert.emails; color: AppTheme.heading; font-weight: 600; wrap: word-wrap; }
+                        if cert.emails != "" : Text { min-height: self.preferred-height; vertical-stretch: 0; text: cert.emails; color: AppTheme.secondary; font-size: TypeScale.secondary; wrap: word-wrap; }
+                        Text { min-height: self.preferred-height; vertical-stretch: 0; text: @tr("Issuer: {} · {} · {}", cert.issuer-cn, cert.validity, cert.fingerprint-short); color: AppTheme.secondary; font-size: TypeScale.caption; wrap: word-wrap; }
+                        HorizontalBox {
+                            padding: 0px; spacing: 8px; alignment: start;
+                            Button { text: @tr("Remove"); destructive: true; enabled: !AccountMailPreferences.busy; clicked => { AccountMailPreferences.smime-delete-cert(cert.id); } }
+                        }
+                    }
+                }
+
+                Text { min-height: self.preferred-height; vertical-stretch: 0; text: @tr("Recipient certificates"); color: AppTheme.heading; font-weight: 600; }
+                if AccountMailPreferences.smime-recipient-certs.length == 0 : Text {
+                    min-height: self.preferred-height; vertical-stretch: 0;
+                    text: @tr("No recipient certificates stored yet. They are collected automatically when you receive verified signed S/MIME mail.");
+                    color: AppTheme.secondary; wrap: word-wrap;
+                }
+                for cert in AccountMailPreferences.smime-recipient-certs : Rectangle {
+                    border-radius: 6px; border-width: 1px; border-color: AppTheme.border-subtle; background: AppTheme.surface-raised;
+                    VerticalBox {
+                        padding: 10px; spacing: 4px;
+                        Text { min-height: self.preferred-height; vertical-stretch: 0; text: cert.subject-cn != "" ? cert.subject-cn : cert.emails; color: AppTheme.heading; font-weight: 600; wrap: word-wrap; }
+                        if cert.emails != "" : Text { min-height: self.preferred-height; vertical-stretch: 0; text: cert.emails; color: AppTheme.secondary; font-size: TypeScale.secondary; wrap: word-wrap; }
+                        Text { min-height: self.preferred-height; vertical-stretch: 0; text: @tr("Issuer: {} · {} · Trust: {}", cert.issuer-cn, cert.validity, cert.trust); color: AppTheme.secondary; font-size: TypeScale.caption; wrap: word-wrap; }
+                        HorizontalBox {
+                            padding: 0px; spacing: 8px; alignment: start;
+                            if cert.trust != "trusted" : Button { text: @tr("Trust"); enabled: !AccountMailPreferences.busy; clicked => { AccountMailPreferences.smime-trust-cert(cert.id, "trusted"); } }
+                            if cert.trust != "distrusted" : Button { text: @tr("Distrust"); enabled: !AccountMailPreferences.busy; clicked => { AccountMailPreferences.smime-trust-cert(cert.id, "distrusted"); } }
+                            if cert.trust != "default" : Button { text: @tr("Reset trust"); enabled: !AccountMailPreferences.busy; clicked => { AccountMailPreferences.smime-trust-cert(cert.id, "default"); } }
+                            Button { text: @tr("Remove"); destructive: true; enabled: !AccountMailPreferences.busy; clicked => { AccountMailPreferences.smime-delete-cert(cert.id); } }
+                        }
+                    }
+                }
+
+                Text { min-height: self.preferred-height; vertical-stretch: 0; text: @tr("Trusted CA certificates"); color: AppTheme.heading; font-weight: 600; }
+                if AccountMailPreferences.smime-ca-certs.length == 0 : Text {
+                    min-height: self.preferred-height; vertical-stretch: 0;
+                    text: @tr("No extra CA certificates imported. System S/MIME trust stores are used automatically.");
+                    color: AppTheme.secondary; wrap: word-wrap;
+                }
+                for cert in AccountMailPreferences.smime-ca-certs : Rectangle {
+                    border-radius: 6px; border-width: 1px; border-color: AppTheme.border-subtle; background: AppTheme.surface-raised;
+                    VerticalBox {
+                        padding: 10px; spacing: 4px;
+                        Text { min-height: self.preferred-height; vertical-stretch: 0; text: cert.subject-cn != "" ? cert.subject-cn : cert.subject-org; color: AppTheme.heading; font-weight: 600; wrap: word-wrap; }
+                        Text { min-height: self.preferred-height; vertical-stretch: 0; text: @tr("{} · {} · Trust: {}", cert.validity, cert.fingerprint-short, cert.trust); color: AppTheme.secondary; font-size: TypeScale.caption; wrap: word-wrap; }
+                        HorizontalBox {
+                            padding: 0px; spacing: 8px; alignment: start;
+                            if cert.trust != "trusted" : Button { text: @tr("Trust"); enabled: !AccountMailPreferences.busy; clicked => { AccountMailPreferences.smime-trust-cert(cert.id, "trusted"); } }
+                            if cert.trust != "distrusted" : Button { text: @tr("Distrust"); enabled: !AccountMailPreferences.busy; clicked => { AccountMailPreferences.smime-trust-cert(cert.id, "distrusted"); } }
+                            if cert.trust != "default" : Button { text: @tr("Reset trust"); enabled: !AccountMailPreferences.busy; clicked => { AccountMailPreferences.smime-trust-cert(cert.id, "default"); } }
+                            Button { text: @tr("Remove"); destructive: true; enabled: !AccountMailPreferences.busy; clicked => { AccountMailPreferences.smime-delete-cert(cert.id); } }
+                        }
+                    }
+                }
+
+                Rectangle { height: 1px; background: AppTheme.border-subtle; }
+
+                Button { text: @tr("Open message file (.eml)"); enabled: !AccountMailPreferences.busy; clicked => { AccountMailPreferences.key-action("open"); } }
+
+                if AccountMailPreferences.reader-open : Rectangle {
+                    border-radius: 8px; border-width: 1px; border-color: AppTheme.border; background: AppTheme.surface-raised;
+                    VerticalBox {
+                        padding: 12px; spacing: 8px;
+                        Text { min-height: self.preferred-height; vertical-stretch: 0; text: @tr("Protected message file"); color: AppTheme.heading; font-weight: 600; }
+                        Text { min-height: self.preferred-height; vertical-stretch: 0; text: AccountMailPreferences.reader-status; color: AppTheme.secondary; wrap: word-wrap; }
+                        TextEdit { wrap: word-wrap; height: 220px; read-only: true; text: AccountMailPreferences.reader-text; }
+                        Text { min-height: self.preferred-height; vertical-stretch: 0; text: @tr("Shown in memory only, without remote images or database indexing."); color: AppTheme.secondary; font-size: TypeScale.caption; wrap: word-wrap; }
+                        HorizontalBox {
+                            padding: 0px; spacing: 8px; alignment: start;
+                            Button { text: @tr("Export decrypted .eml"); enabled: AccountMailPreferences.reader-text != ""; clicked => { AccountMailPreferences.export-message(); } }
+                            Button { text: @tr("Close"); clicked => { AccountMailPreferences.close-reader(); AccountMailPreferences.reader-open = false; AccountMailPreferences.reader-text = ""; AccountMailPreferences.reader-status = ""; } }
+                        }
+                    }
+                }
+
+                Text { min-height: self.preferred-height; vertical-stretch: 0; text: @tr("Subjects and addresses remain visible. Protected drafts stay on this device. Existing server drafts are not retroactively protected."); color: AppTheme.secondary; wrap: word-wrap; }
             }
             if AccountMailPreferences.busy || AccountMailPreferences.status != "" : Text {
                 text: AccountMailPreferences.busy ? @tr("Working…") : AccountMailPreferences.status;
                 color: AppTheme.secondary; wrap: word-wrap;
             }
         }
-    }
-}
-
-export component OpenPgpReader inherits Rectangle {
-    visible: AccountMailPreferences.reader-open;
-    background: AppTheme.surface;
-    VerticalBox {
-        padding: 24px; spacing: 12px;
-        Text { min-height: self.preferred-height; vertical-stretch: 0; text: @tr("OpenPGP message"); color: AppTheme.heading; font-size: TypeScale.subtitle; font-weight: 700; }
-        Text { min-height: self.preferred-height; vertical-stretch: 0; text: AccountMailPreferences.reader-status; color: AppTheme.secondary; wrap: word-wrap; }
-        TextEdit { wrap: word-wrap; vertical-stretch: 1; read-only: true; text: AccountMailPreferences.reader-text; }
-        Text { min-height: self.preferred-height; vertical-stretch: 0; text: @tr("Decrypted content is shown as text, without remote content. It is not added to search or saved to the mail database."); color: AppTheme.secondary; wrap: word-wrap; }
-        Button { text: @tr("Export decrypted message"); enabled: AccountMailPreferences.reader-text != ""; clicked => { AccountMailPreferences.export-message(); } }
-        Button { text: @tr("Close"); clicked => { AccountMailPreferences.close-reader(); AccountMailPreferences.reader-open = false; AccountMailPreferences.reader-text = ""; AccountMailPreferences.reader-status = ""; } }
     }
 }

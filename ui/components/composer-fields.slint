@@ -318,6 +318,7 @@ export component ComposerRecipients inherits Rectangle {
     in-out property <int> highlighted-contact: 0;
     callback search-contacts(string);
     callback contact-selected(int);
+    callback recipients-changed();
     private property <bool> show-cc: root.cc != "";
     private property <bool> show-bcc: root.bcc != "";
     // Recipients filled in for the user, such as from a mail link, always
@@ -376,6 +377,7 @@ export component ComposerRecipients inherits Rectangle {
                         root.suggestions-dismissed = false;
                         root.highlighted-contact = 0;
                         root.search-contacts(value);
+                        root.recipients-changed();
                         if (root.contacts.length > 0) {
                             contact-popup.show();
                             to-row.focus();
@@ -397,6 +399,7 @@ export component ComposerRecipients inherits Rectangle {
                     text-color: root.body-color;
                     placeholder-color: root.muted-color;
                     focus-color: root.accent-color;
+                    edited(value) => { root.recipients-changed(); }
                 }
 
                 if root.show-bcc : RecipientRow {
@@ -408,6 +411,7 @@ export component ComposerRecipients inherits Rectangle {
                     text-color: root.body-color;
                     placeholder-color: root.muted-color;
                     focus-color: root.accent-color;
+                    edited(value) => { root.recipients-changed(); }
                 }
             }
 

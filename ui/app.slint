@@ -1,5 +1,5 @@
-export { AccountMailPreferences, SignatureChoice } from "components/account-mail-preferences.slint";
-import { OpenPgpReader } from "components/account-mail-preferences.slint";
+export { AccountMailPreferences, SignatureChoice, SmimeCertRow } from "components/account-mail-preferences.slint";
+export { MessageSecurity } from "components/message-security-bar.slint";
 import { MailAttachments } from "models.slint";
 import { AttachmentPreviewDialog } from "dialogs/attachment-preview-dialog.slint";
 export { MailAttachments, MailAttachment } from "models.slint";
@@ -498,6 +498,7 @@ export global I18n {
         if (key == "This email link is too long to open.") { return @tr("This email link is too long to open."); }
         if (key == "The email link will open when you close this message.") { return @tr("The email link will open when you close this message."); }
         if (key == "The message you were writing was saved to Drafts.") { return @tr("The message you were writing was saved to Drafts."); }
+        if (key == "Remove the quoted decrypted text or keep encryption enabled before continuing.") { return @tr("Remove the quoted decrypted text or keep encryption enabled before continuing."); }
         if (key == "Files from links are never attached for you. Attach them yourself if you trust them: {}") { return @tr("Files from links are never attached for you. Attach them yourself if you trust them: {}", argument); }
         if (key == "Copied HTML source") { return @tr("Copied HTML source"); }
         if (key == "Copied HTML source. Paste it into the issue.") { return @tr("Copied HTML source. Paste it into the issue."); }
@@ -3158,13 +3159,6 @@ export component AppWindow inherits Window {
         width: root.content-width;
         height: root.content-height;
         compact: root.compact-layout;
-    }
-
-    // Below the tab strip and inside the safe area, like the dialogs.
-    OpenPgpReader {
-        x: root.content-x; y: root.content-y;
-        width: root.content-width;
-        height: root.content-height;
     }
 
     // Keep the startup shell movable while its input is blocked.
