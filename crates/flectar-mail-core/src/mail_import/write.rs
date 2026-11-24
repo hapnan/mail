@@ -163,10 +163,13 @@ impl crate::Core {
                         seen,
                         flagged,
                         draft: false,
-                        has_attachments: parsed
-                            .attachments
-                            .iter()
-                            .any(|attachment| !attachment.is_inline),
+                        has_attachments: parsed.attachments.iter().any(|attachment| {
+                            !attachment.is_inline
+                                && !attachment
+                                    .mime_type
+                                    .as_deref()
+                                    .is_some_and(crate::mime::is_crypto_signature_part)
+                        }),
                         size,
                         // Saved mail is answered, or past answering.
                         receipt_handled: true,
@@ -909,10 +912,13 @@ impl Writer<'_> {
                             seen: recorded.read.unwrap_or(true),
                             flagged: recorded.starred,
                             draft: false,
-                            has_attachments: parsed
-                                .attachments
-                                .iter()
-                                .any(|attachment| !attachment.is_inline),
+                            has_attachments: parsed.attachments.iter().any(|attachment| {
+                                !attachment.is_inline
+                                    && !attachment
+                                        .mime_type
+                                        .as_deref()
+                                        .is_some_and(crate::mime::is_crypto_signature_part)
+                            }),
                             size: i64::try_from(raw.len()).ok(),
                             receipt_handled: true,
                         },
