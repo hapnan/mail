@@ -1,4 +1,5 @@
 import { AccountMailPreferences } from "../components/account-mail-preferences.slint";
+import { MessageSecurity, MessageSecurityBar } from "../components/message-security-bar.slint";
 import { ActionMenu, ActionMenuEntry } from "../components/action-menu.slint";
 import { ZoomControls } from "../components/zoom-controls.slint";
 import { CheckBox, HorizontalBox, ListView, ScrollView, VerticalBox } from "std-widgets.slint";
@@ -477,7 +478,7 @@ export component MailReadingPane inherits FocusScope {
         { id: "edit_as_new", title: @tr("Edit as new"), icon: @image-url("../icons/lucide/outline/compose.svg") },
         { id: "star", title: root.selected_starred ? @tr("Remove star") : @tr("Star message"), icon: root.selected_starred ? @image-url("../icons/lucide/filled/star.svg") : @image-url("../icons/lucide/outline/star.svg") },
         { id: "labels", title: @tr("Manage labels"), icon: root.selected-account-uses-labels ? @image-url("../icons/lucide/filled/tag.svg") : @image-url("../icons/lucide/filled/file-directory.svg") },
-        { id: "openpgp", title: @tr("Decrypt / verify OpenPGP"), icon: @image-url("../icons/lucide/outline/lock.svg") },
+        { id: "security", title: @tr("Decrypt / verify"), icon: @image-url("../icons/lucide/outline/shield.svg") },
         { id: "print", title: @tr("Print message"), icon: @image-url("../icons/lucide/outline/printer.svg") },
         { id: "browser", title: @tr("Open in browser"), icon: @image-url("../icons/lucide/outline/browser.svg") },
         { id: "rendering_info", title: @tr("About email rendering"), icon: @image-url("../icons/lucide/outline/info.svg") },
@@ -507,7 +508,7 @@ export component MailReadingPane inherits FocusScope {
         { id: "edit_as_new", title: @tr("Edit as new"), icon: @image-url("../icons/lucide/outline/compose.svg") },
         { id: "star", title: root.selected_starred ? @tr("Remove star") : @tr("Star message"), icon: root.selected_starred ? @image-url("../icons/lucide/filled/star.svg") : @image-url("../icons/lucide/outline/star.svg") },
         { id: "labels", title: @tr("Manage labels"), icon: root.selected-account-uses-labels ? @image-url("../icons/lucide/filled/tag.svg") : @image-url("../icons/lucide/filled/file-directory.svg") },
-        { id: "openpgp", title: @tr("Decrypt / verify OpenPGP"), icon: @image-url("../icons/lucide/outline/lock.svg") },
+        { id: "security", title: @tr("Decrypt / verify"), icon: @image-url("../icons/lucide/outline/shield.svg") },
         { id: "browser", title: @tr("Open in browser"), icon: @image-url("../icons/lucide/outline/browser.svg") },
         { id: "rendering_info", title: @tr("About email rendering"), icon: @image-url("../icons/lucide/outline/info.svg") },
         { id: "source", title: root.source_mode ? @tr("Show rendered message") : @tr("Show HTML source"), icon: root.source_mode ? @image-url("../icons/lucide/outline/browser.svg") : @image-url("../icons/lucide/outline/code.svg") },
@@ -537,7 +538,7 @@ export component MailReadingPane inherits FocusScope {
         { id: "edit_as_new", title: @tr("Edit as new"), icon: @image-url("../icons/lucide/outline/compose.svg"), disabled: !LocalMailUi.can-send },
         { id: "star", title: root.selected_starred ? @tr("Remove star") : @tr("Star message"), icon: root.selected_starred ? @image-url("../icons/lucide/filled/star.svg") : @image-url("../icons/lucide/outline/star.svg") },
         { id: "labels", title: @tr("Manage labels"), icon: root.selected-account-uses-labels ? @image-url("../icons/lucide/filled/tag.svg") : @image-url("../icons/lucide/filled/file-directory.svg") },
-        { id: "openpgp", title: @tr("Decrypt / verify OpenPGP"), icon: @image-url("../icons/lucide/outline/lock.svg") },
+        { id: "security", title: @tr("Decrypt / verify"), icon: @image-url("../icons/lucide/outline/shield.svg") },
         { id: "print", title: @tr("Print message"), icon: @image-url("../icons/lucide/outline/printer.svg") },
         { id: "browser", title: @tr("Open in browser"), icon: @image-url("../icons/lucide/outline/browser.svg") },
         { id: "rendering_info", title: @tr("About email rendering"), icon: @image-url("../icons/lucide/outline/info.svg") },
@@ -560,7 +561,7 @@ export component MailReadingPane inherits FocusScope {
         { id: "edit_as_new", title: @tr("Edit as new"), icon: @image-url("../icons/lucide/outline/compose.svg"), disabled: !LocalMailUi.can-send },
         { id: "star", title: root.selected_starred ? @tr("Remove star") : @tr("Star message"), icon: root.selected_starred ? @image-url("../icons/lucide/filled/star.svg") : @image-url("../icons/lucide/outline/star.svg") },
         { id: "labels", title: @tr("Manage labels"), icon: root.selected-account-uses-labels ? @image-url("../icons/lucide/filled/tag.svg") : @image-url("../icons/lucide/filled/file-directory.svg") },
-        { id: "openpgp", title: @tr("Decrypt / verify OpenPGP"), icon: @image-url("../icons/lucide/outline/lock.svg") },
+        { id: "security", title: @tr("Decrypt / verify"), icon: @image-url("../icons/lucide/outline/shield.svg") },
         { id: "browser", title: @tr("Open in browser"), icon: @image-url("../icons/lucide/outline/browser.svg") },
         { id: "rendering_info", title: @tr("About email rendering"), icon: @image-url("../icons/lucide/outline/info.svg") },
         { id: "source", title: root.source_mode ? @tr("Show rendered message") : @tr("Show HTML source"), icon: root.source_mode ? @image-url("../icons/lucide/outline/browser.svg") : @image-url("../icons/lucide/outline/code.svg") },
@@ -1274,8 +1275,8 @@ export component MailReadingPane inherits FocusScope {
                                         root.label-search-query = "";
                                         root.search-mail-labels("");
                                         label-popup.show();
-                                    } else if action == "openpgp" {
-                                        AccountMailPreferences.read-message();
+                                    } else if action == "security" {
+                                        MessageSecurity.decrypt();
                                     } else if action == "summarize" {
                                         AiSummary.summarize();
                                     } else if action == "translate" {
@@ -1539,6 +1540,12 @@ export component MailReadingPane inherits FocusScope {
                                         ReaderControl { compact: root.compact; icon: @image-url("../icons/lucide/outline/chevron-down.svg"); tooltip-text: @tr("Next match"); clicked => { EmailReader.find(EmailReader.query, 1); } }
                                         ReaderControl { compact: root.compact; icon: @image-url("../icons/lucide/outline/x.svg"); tooltip-text: @tr("Close find"); clicked => { EmailReader.find-open = false; } }
                                     }
+                                    // End-to-end S/MIME / OpenPGP security indicator,
+                                    // distinct from server-side DKIM/DMARC authentication.
+                                    if MessageSecurity.visible : MessageSecurityBar {
+                                        compact: root.compact;
+                                        text-color: root.secondary-text;
+                                    }
                                     // RFC 2369 list mail: a way out, above the message as
                                     // Apple Mail, Outlook and Fastmail put it.
                                     if Unsubscribe.available && !LocalMailUi.selected : HorizontalBox {
@@ -1660,14 +1667,16 @@ export component MailReadingPane inherits FocusScope {
                                             padding-right: 8px;
                                             spacing: 10px;
                                             Text {
-                                                text: @tr("Remote images were blocked to protect your privacy.");
+                                                text: MessageSecurity.decrypted-inline
+                                                    ? @tr("Remote images are blocked for decrypted messages.")
+                                                    : @tr("Remote images were blocked to protect your privacy.");
                                                 color: root.secondary-text;
                                                 font-size: TypeScale.secondary;
                                                 vertical-alignment: center;
                                                 horizontal-stretch: 1;
                                                 overflow: elide;
                                             }
-                                            Button {
+                                            if !MessageSecurity.decrypted-inline : Button {
                                                 height: 26px;
                                                 text: @tr("Load images");
                                                 clicked => { root.load-remote-images-for-message(); }
