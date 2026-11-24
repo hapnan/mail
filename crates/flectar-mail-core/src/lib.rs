@@ -302,6 +302,8 @@ fn normalize_account_email(value: &str) -> Option<String> {
 /// satisfy. Interactive setup checks the same fields as the user types them.
 pub(crate) fn validate_portable_account(config: &PortableAccountConfig) -> Result<()> {
     net::tls::trusted_certificates(&config.settings.connection.trusted_certificate_pem)?;
+    let mut security_check = config.settings.security.clone();
+    security_check.validate()?;
     let email = config.email.trim();
     if email.len() > 320 || !email.contains('@') {
         return Err(CoreError::Other(format!(
@@ -4634,6 +4636,9 @@ impl Core {
                         attachments: Vec::new(),
                         request_read_receipt: false,
                         importance: Default::default(),
+                        security_protocol: None,
+                        security_sign: None,
+                        security_encrypt: None,
                     })
                     .await?;
                 let queued = self
@@ -6881,6 +6886,23 @@ impl Core {
                         if updated != 1 {
                             return Err(CoreError::NotFound("draft".into()));
                         }
+                        tx.execute(
+                            "INSERT INTO drafts_meta
+                                    (message_id, mode, security_protocol, security_sign, security_encrypt)
+                             VALUES (?1, ?2, ?3, ?4, ?5)
+                             ON CONFLICT(message_id) DO UPDATE SET
+                                    security_protocol = excluded.security_protocol,
+                                    security_sign = excluded.security_sign,
+                                    security_encrypt = excluded.security_encrypt",
+                            rusqlite::params![
+                                id,
+                                args.mode,
+                                args.security_protocol
+                                    .map(crate::mail_security::SecurityProtocol::as_str),
+                                args.security_sign.map(i64::from),
+                                args.security_encrypt.map(i64::from),
+                            ],
+                        )?;
                         id
                     }
                     None => {
@@ -6934,13 +6956,18 @@ impl Core {
                             .flatten();
                         tx.execute(
                             "INSERT INTO drafts_meta
-                                    (message_id, mode, in_reply_to_message_id, in_reply_to_header)
-                             VALUES (?1, ?2, ?3, ?4)",
+                                    (message_id, mode, in_reply_to_message_id, in_reply_to_header,
+                                     security_protocol, security_sign, security_encrypt)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                             rusqlite::params![
                                 id,
                                 args.mode,
                                 args.in_reply_to_message_id,
-                                in_reply_to_header
+                                in_reply_to_header,
+                                args.security_protocol
+                                    .map(crate::mail_security::SecurityProtocol::as_str),
+                                args.security_sign.map(i64::from),
+                                args.security_encrypt.map(i64::from),
                             ],
                         )?;
                         id
@@ -6994,19 +7021,31 @@ impl Core {
                     repo::threads::recompute(&tx, tid)?;
                 }
                 repo::search::index_message(&tx, draft_id)?;
-                let security = repo::accounts::get_config(&tx, args.account_id)?.ok_or_else(|| CoreError::NotFound("account".into()))?.settings.security;
-                // Protected drafts stay local until explicit Send. Even incomplete
-                // recipient lists must never cause a plaintext server upload.
+                let account_security = repo::accounts::get_config(&tx, args.account_id)?
+                    .ok_or_else(|| CoreError::NotFound("account".into()))?
+                    .settings
+                    .security;
+                let effective_security = crate::mail_security::OutgoingSecurityPlan::from_identity(
+                    &sender.email,
+                    &account_security,
+                    args.security_protocol,
+                    args.security_sign,
+                    args.security_encrypt,
+                );
+                // Protected drafts stay local until explicit Send. Always cancel
+                // any prior pending save_draft BEFORE checking effective_security
+                // so switching from an unprotected identity to a protected one
+                // can never upload stale plaintext to the server.
+                tx.execute(
+                    "UPDATE pending_actions SET state='cancelled',finished_at=?2
+                     WHERE message_id=?1 AND kind='save_draft' AND state='pending'",
+                    rusqlite::params![draft_id, now_ms()],
+                )?;
                 let uploads_drafts = match mail_protocol {
                     MailProtocol::Gmail | MailProtocol::Jmap => true,
                     MailProtocol::Imap | MailProtocol::Pop3 | MailProtocol::Local => false,
                 };
-                let sync_remote_account = if !security.enabled() && uploads_drafts {
-                    tx.execute(
-                        "UPDATE pending_actions SET state='cancelled',finished_at=?2
-                         WHERE message_id=?1 AND kind='save_draft' AND state='pending'",
-                        rusqlite::params![draft_id, now_ms()],
-                    )?;
+                let sync_remote_account = if !effective_security.enabled() && uploads_drafts {
                     repo::actions::enqueue(
                         &tx,
                         args.account_id,
@@ -7074,7 +7113,8 @@ impl Core {
                                 COALESCE(b.text_body, ''), b.html_body,
                                 COALESCE(dm.mode, 'new'), dm.in_reply_to_message_id,
                                 m.is_draft, dm.in_reply_to_header, m.receipt_to IS NOT NULL,
-                                m.importance
+                                m.importance,
+                                dm.security_protocol, dm.security_sign, dm.security_encrypt
                          FROM messages m
                          LEFT JOIN message_bodies b ON b.message_id = m.id
                          LEFT JOIN drafts_meta dm ON dm.message_id = m.id
@@ -7084,6 +7124,12 @@ impl Core {
                             let is_draft = row.get::<_, i64>(11)? != 0;
                             let from_name = row.get::<_, Option<String>>(1)?;
                             let from_email = row.get::<_, Option<String>>(2)?;
+                            let sec_proto = row
+                                .get::<_, Option<String>>(15)?
+                                .as_deref()
+                                .map(crate::mail_security::SecurityProtocol::parse);
+                            let sec_sign = row.get::<_, Option<i64>>(16)?.map(|v| v != 0);
+                            let sec_encrypt = row.get::<_, Option<i64>>(17)?.map(|v| v != 0);
                             Ok((
                                 SaveDraftArgs {
                                     draft_id: Some(draft_id),
@@ -7104,6 +7150,9 @@ impl Core {
                                     attachments: Vec::new(),
                                     request_read_receipt: row.get(13)?,
                                     importance: Importance::from_i64(row.get(14)?),
+                                    security_protocol: sec_proto,
+                                    security_sign: sec_sign,
+                                    security_encrypt: sec_encrypt,
                                 },
                                 is_draft,
                             ))
@@ -7375,7 +7424,7 @@ impl Core {
                 .await?;
             self.unhold_send(action).await?;
         }
-        let (policy, sender, recipients, protocol) = self
+        let (policy, recipients, has_bcc, protocol) = self
             .db
             .read(move |conn| {
                 let detail = repo::messages::detail(conn, draft_id)?;
@@ -7389,9 +7438,11 @@ impl Core {
                     [draft_id],
                     |r| r.get(0),
                 )?;
+                let bcc_list: Vec<Address> = serde_json::from_str(&bcc)?;
+                let has_bcc = !bcc_list.is_empty();
                 let mut recipients = detail.to;
                 recipients.extend(detail.cc);
-                recipients.extend(serde_json::from_str::<Vec<Address>>(&bcc)?);
+                recipients.extend(bcc_list);
                 let sender = detail.from.email;
                 if repo::sender_identities::get_verified(conn, detail.account_id, &sender)?
                     .is_none()
@@ -7400,25 +7451,24 @@ impl Core {
                         "{sender} is not an authorized sender identity for this account"
                     )));
                 }
-                Ok((
-                    config.settings.security,
-                    sender,
-                    recipients,
-                    config.mail_protocol,
-                ))
+                let plan =
+                    crate::mail_security::resolve_draft_security_plan(conn, detail.account_id, draft_id)?;
+                Ok((plan, recipients, has_bcc, config.mail_protocol))
             })
             .await?;
-        crate::mail_security::Gpg::default()
-            .preflight(&policy, &sender, &recipients)
-            .await?;
-        // With Flectar Mail Sync, a scheduled send can go out from any of
-        // the user's devices: a Gmail or JMAP draft waits on the mail
-        // server, and an IMAP or POP3 message travels in its record. A
-        // protected draft never reaches the mail server, so a Gmail or JMAP
-        // one stays with this device; an IMAP or POP3 one travels already
-        // signed and encrypted, and other devices send it without the keys.
-        // A JMAP server that holds scheduled mail sends it even with every
-        // device off, from the account's Scheduled mailbox.
+        crate::mail_security::preflight_outgoing_plan(
+            &self.db,
+            &self.paths,
+            self.credentials.clone(),
+            &policy,
+            &recipients,
+        )
+        .await?;
+        // S/MIME split-Bcc messages require generating independent per-Bcc CMS
+        // envelopes at delivery time, so they stay local to the originating device.
+        let smime_split_bcc = policy.protocol == crate::mail_security::SecurityProtocol::Smime
+            && policy.encrypt
+            && has_bcc;
         let server_hold = match (protocol, args.send_at) {
             (MailProtocol::Jmap, Some(send_at)) if !policy.enabled() => {
                 self.db
@@ -7438,7 +7488,9 @@ impl Core {
             {
                 self.shared_send_device()
             }
-            MailProtocol::Imap | MailProtocol::Pop3 if args.send_at.is_some() => {
+            MailProtocol::Imap | MailProtocol::Pop3
+                if args.send_at.is_some() && !smime_split_bcc =>
+            {
                 self.shared_send_device()
             }
             _ => None,
@@ -9438,6 +9490,9 @@ impl Core {
                 }],
                 request_read_receipt: false,
                 importance: Default::default(),
+                security_protocol: None,
+                security_sign: None,
+                security_encrypt: None,
             })
             .await?;
         // The draft staged its own copy; the temp file can go.
@@ -9634,6 +9689,16 @@ impl Core {
         let settings = self.db.read(|conn| repo::settings::get(conn)).await?;
         let cfg = self.ai_config_from(&settings, Scenario::Summarize).await?;
         let detail = self.get_thread(thread_id).await?;
+        if detail
+            .messages
+            .iter()
+            .any(crate::agents::is_end_to_end_encrypted)
+        {
+            return Err(CoreError::Other(
+                "End-to-end encrypted conversations cannot be sent to external AI summarization"
+                    .into(),
+            ));
+        }
         let context = ai::thread_context(&detail.messages, ai_budget(&settings));
         let bus = self.bus.clone();
         let mut summary = ai::summarize_thread_stream(
@@ -9669,6 +9734,13 @@ impl Core {
         let settings = self.db.read(|conn| repo::settings::get(conn)).await?;
         let cfg = self.ai_config_from(&settings, Scenario::QuickReply).await?;
         let detail = self.get_thread(thread_id).await?;
+        if detail
+            .messages
+            .iter()
+            .any(crate::agents::is_end_to_end_encrypted)
+        {
+            return Ok(Vec::new());
+        }
         let context = ai::thread_context(&detail.messages, ai_budget(&settings) / 2).json;
         // Match the user's learned voice when voice drafting is enabled, same as
         // full AI drafts; otherwise pass an empty profile for the neutral prompt.
@@ -12005,7 +12077,7 @@ fn server_holds(conn: &rusqlite::Connection, draft_id: i64, send_at: i64) -> Res
 fn schedule_shared_send(
     conn: &rusqlite::Connection,
     draft: &repo::messages::MessageRow,
-    policy: &crate::mail_security::MailSecurity,
+    policy: &crate::mail_security::OutgoingSecurityPlan,
     send_at: i64,
     me: &str,
     uploads_drafts: bool,
@@ -14265,6 +14337,9 @@ mod message_by_header_id_tests {
             attachments: Vec::new(),
             request_read_receipt: false,
             importance: Default::default(),
+            security_protocol: None,
+            security_sign: None,
+            security_encrypt: None,
         };
         let headers = |id| {
             let core = &core;
@@ -14390,6 +14465,9 @@ mod draft_staging_tests {
             }],
             request_read_receipt: false,
             importance: Default::default(),
+            security_protocol: None,
+            security_sign: None,
+            security_encrypt: None,
         }
     }
 
@@ -14506,6 +14584,9 @@ mod draft_staging_tests {
             attachments: Vec::new(),
             request_read_receipt: false,
             importance: Default::default(),
+            security_protocol: None,
+            security_sign: None,
+            security_encrypt: None,
         };
         let thread_of = |message_id: i64| {
             let core = core.clone();
