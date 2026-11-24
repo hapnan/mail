@@ -3925,9 +3925,13 @@ impl SelectivePersistGuard {
 /// larger one returns the original message with its files, and is cached
 /// like any other message.
 pub(crate) const WHOLE_RECEIPT_LIMIT: u64 = 256 * 1024;
+/// Raw MIME caching limit during background sync for S/MIME and OpenPGP
+/// messages so signatures and encrypted payloads verify without extra fetches.
+pub(crate) const WHOLE_CRYPTO_LIMIT: u64 = 10 * 1024 * 1024;
 
 fn fetch_receipt_whole(plan: &crate::mime::MimePlan) -> bool {
-    plan.carries_disposition_report() && plan.encoded_size() <= WHOLE_RECEIPT_LIMIT
+    (plan.carries_disposition_report() && plan.encoded_size() <= WHOLE_RECEIPT_LIMIT)
+        || (plan.carries_crypto_content() && plan.encoded_size() <= WHOLE_CRYPTO_LIMIT)
 }
 
 fn can_persist_selective_content(

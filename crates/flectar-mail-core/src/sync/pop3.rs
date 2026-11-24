@@ -899,10 +899,13 @@ async fn store(ctx: &SyncCtx, account_id: i64, candidate: &Candidate, raw: Vec<u
                     seen: false,
                     flagged: false,
                     draft: false,
-                    has_attachments: parsed
-                        .attachments
-                        .iter()
-                        .any(|attachment| !attachment.is_inline),
+                    has_attachments: parsed.attachments.iter().any(|attachment| {
+                        !attachment.is_inline
+                            && !attachment
+                                .mime_type
+                                .as_deref()
+                                .is_some_and(crate::mime::is_crypto_signature_part)
+                    }),
                     size: i64::try_from(size).ok(),
                     // POP3 keeps no flags; this device records the answer.
                     receipt_handled: false,

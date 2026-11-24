@@ -342,10 +342,13 @@ pub(crate) fn store_body(
         // Real files only, mirroring BODYSTRUCTURE's disposition check and
         // the message-card footer (both ignore inline images), so the list
         // paperclip stays consistent before and after the body arrives.
-        parsed
-            .attachments
-            .iter()
-            .any(|attachment| !attachment.is_inline),
+        parsed.attachments.iter().any(|attachment| {
+            !attachment.is_inline
+                && !attachment
+                    .mime_type
+                    .as_deref()
+                    .is_some_and(crate::mime::is_crypto_signature_part)
+        }),
         Some(&parsed.snippet),
     )?;
     repo::messages::set_sender_verification(conn, message_id, parsed.headers.sender_verification)?;

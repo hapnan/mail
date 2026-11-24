@@ -857,6 +857,25 @@ impl GmailApi {
         .await
     }
 
+    /// Insert a raw message directly into Gmail (e.g., `SENT` for Bcc-only
+    /// S/MIME primary copy) without triggering SMTP delivery.
+    async fn insert_message(
+        &self,
+        raw: &[u8],
+        label_ids: &[&str],
+        thread_id: Option<&str>,
+    ) -> Result<Value> {
+        self.post_json(
+            &format!("{GMAIL_API}/messages?internalDateSource=dateHeader"),
+            &json!({
+                "raw": URL_SAFE_NO_PAD.encode(raw),
+                "labelIds": label_ids,
+                "threadId": thread_id,
+            }),
+        )
+        .await
+    }
+
     async fn send_draft(&self, draft_id: &str) -> Result<Value> {
         self.post_json(
             &format!("{GMAIL_API}/drafts/send"),
@@ -2008,13 +2027,18 @@ fn payload_has_file_attachments(root: &Value) -> Result<bool> {
             .get("filename")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        let mime_type = part
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let disposition = part_headers(part)
             .get("content-disposition")
             .map(String::as_str)
             .unwrap_or_default()
             .to_ascii_lowercase();
-        if disposition.starts_with("attachment")
-            || (!filename.is_empty() && !disposition.starts_with("inline"))
+        if !crate::mime::is_crypto_signature_part(mime_type)
+            && (disposition.starts_with("attachment")
+                || (!filename.is_empty() && !disposition.starts_with("inline")))
         {
             return Ok(true);
         }
@@ -2714,14 +2738,17 @@ async fn hydrate_at(
     base: &str,
     resource: &Value,
 ) -> Result<HydratedBody> {
-    if !shows_messages(resource.get("payload").unwrap_or(&Value::Null)) {
-        return hydrate_parts(api, resource).await;
-    }
-    let provider_message_id = required_string(resource, "id")?;
+    let payload = resource.get("payload").unwrap_or(&Value::Null);
     let size = resource
         .get("sizeEstimate")
         .and_then(Value::as_u64)
         .unwrap_or_default();
+    let fetch_raw = shows_messages(payload)
+        || (has_crypto_payload(payload) && size <= crate::sync::engine::WHOLE_CRYPTO_LIMIT);
+    if !fetch_raw {
+        return hydrate_parts(api, resource).await;
+    }
+    let provider_message_id = required_string(resource, "id")?;
     let raw = api.raw_message_at(base, provider_message_id, size).await?;
     let parsed = crate::sync::ingest::parse_or_text(&raw);
     let dir = ctx.paths.mail_dir(config.id);
@@ -2778,6 +2805,28 @@ fn shows_messages(part: &Value) -> bool {
             .get("parts")
             .and_then(Value::as_array)
             .is_some_and(|parts| parts.iter().any(shows_messages))
+}
+
+/// Whether `part` (or its top-level children) carries S/MIME or OpenPGP content
+/// that requires raw RFC 5322 bytes for cryptographic verification or decryption.
+fn has_crypto_payload(part: &Value) -> bool {
+    let media_type = part
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if crate::mime::is_crypto_mime_part(media_type) {
+        return true;
+    }
+    part.get("parts")
+        .and_then(Value::as_array)
+        .is_some_and(|parts| {
+            parts.iter().any(|child| {
+                child
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .is_some_and(crate::mime::is_crypto_mime_part)
+            })
+        })
 }
 
 async fn hydrate_parts(api: &GmailApi, resource: &Value) -> Result<HydratedBody> {
@@ -3468,6 +3517,8 @@ async fn sync_inbox_count(ctx: &SyncCtx, account_id: i64, api: &GmailApi) -> Res
 
 struct PreparedDraft {
     raw: Vec<u8>,
+    bcc_deliveries: Vec<crate::mail_security::BccDelivery>,
+    has_to_cc: bool,
     message_id: String,
     provider_thread_id: Option<String>,
     provider_draft_id: Option<String>,
@@ -3650,17 +3701,21 @@ async fn prepare_draft(
         receipt_to: &receipt_to,
         importance,
     };
-    let security_recipients = outgoing
-        .to
-        .iter()
-        .chain(outgoing.cc)
-        .chain(outgoing.bcc)
-        .cloned()
-        .collect();
+    let to_cc: Vec<Address> = outgoing.to.iter().chain(outgoing.cc).cloned().collect();
+    let bcc_list: Vec<Address> = outgoing.bcc.to_vec();
+    let has_to_cc = !to_cc.is_empty();
     let (message_id, raw) = crate::mime::build_message_owned(outgoing)?;
-    let raw =
-        crate::mail_security::protect_draft(&ctx.db, config.id, draft_id, raw, security_recipients)
-            .await?;
+    let protected = crate::mail_security::protect_draft(
+        &ctx.db,
+        &ctx.paths,
+        ctx.credentials.clone(),
+        config.id,
+        draft_id,
+        raw,
+        to_cc,
+        bcc_list,
+    )
+    .await?;
     let bare_message_id = message_id.trim_matches(['<', '>']).to_owned();
     if stored_message_id.as_deref() != Some(bare_message_id.as_str()) {
         let stable_id = bare_message_id.clone();
@@ -3675,7 +3730,9 @@ async fn prepare_draft(
             .await?;
     }
     Ok(PreparedDraft {
-        raw,
+        raw: protected.primary_raw,
+        bcc_deliveries: protected.bcc_deliveries,
+        has_to_cc,
         message_id,
         provider_thread_id,
         provider_draft_id,
@@ -3791,9 +3848,13 @@ async fn send_remote_draft(
     ctx: &SyncCtx,
     config: &AccountConfig,
     api: &GmailApi,
+    action: &repo::actions::PendingAction,
     draft_id: i64,
 ) -> Result<()> {
     let prepared = prepare_draft(ctx, config, api, draft_id).await?;
+    if !prepared.bcc_deliveries.is_empty() {
+        return send_split_bcc_gmail(ctx, config, api, action, draft_id, prepared).await;
+    }
     if let Some(sent) = api.find_sent_by_message_id(&prepared.message_id).await? {
         return finalize_sent_draft(ctx, config, draft_id, sent, &prepared.message_id).await;
     }
@@ -3871,6 +3932,122 @@ async fn send_remote_draft(
         }
     };
     finalize_sent_draft(ctx, config, draft_id, sent, &prepared.message_id).await
+}
+
+/// Split-Bcc S/MIME Gmail delivery:
+/// Gmail derives `RCPT TO` strictly from RFC 5322 headers (`To`, `Cc`, `Bcc`).
+/// 1. Primary envelope (`To + Cc + sender`) is sent with `Bcc:` stripped (or
+///    inserted directly into `SENT` via `messages.insert` when Bcc-only).
+/// 2. Each Bcc envelope is sent via `messages.send` with
+///    `To: undisclosed-recipients:;`, `Cc:` omitted, `Bcc: <single_bcc>`, and
+///    a derived unique `Message-ID`, then its redundant `SENT` copy is trashed
+///    so only the single sender-readable `Sent` copy remains.
+///
+/// Progress (`primarySent` / `sentBcc`) is tracked durably for idempotent retries.
+async fn send_split_bcc_gmail(
+    ctx: &SyncCtx,
+    config: &AccountConfig,
+    api: &GmailApi,
+    action: &repo::actions::PendingAction,
+    draft_id: i64,
+    prepared: PreparedDraft,
+) -> Result<()> {
+    let mut primary_sent = action.payload["primarySent"].as_bool().unwrap_or(false);
+    let mut sent_bcc: std::collections::HashSet<String> = action.payload["sentBcc"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_ascii_lowercase))
+        .collect();
+
+    let mut primary_sent_value: Option<Value> = if primary_sent {
+        api.find_sent_by_message_id(&prepared.message_id).await?
+    } else {
+        None
+    };
+
+    if !primary_sent {
+        let primary_no_bcc = crate::mail_security::without_bcc(&prepared.raw)?;
+        let sent = if let Some(existing) = api.find_sent_by_message_id(&prepared.message_id).await?
+        {
+            existing
+        } else if prepared.has_to_cc {
+            api.send_raw(&primary_no_bcc, prepared.provider_thread_id.as_deref())
+                .await?
+        } else {
+            // Bcc-only: store the sender-decryptable primary envelope directly in SENT.
+            api.insert_message(
+                &primary_no_bcc,
+                &["SENT"],
+                prepared.provider_thread_id.as_deref(),
+            )
+            .await?
+        };
+        if let Some(draft_ref) = prepared.provider_draft_id.as_deref() {
+            let _ = api.delete_draft(draft_ref).await;
+        }
+        primary_sent_value = Some(sent);
+        primary_sent = true;
+        let action_id = action.id;
+        ctx.db
+            .write(move |conn| {
+                if let Some(mut cur) = repo::actions::get(conn, action_id)? {
+                    cur.payload["primarySent"] = serde_json::Value::Bool(true);
+                    repo::actions::set_payload(conn, action_id, &cur.payload)?;
+                }
+                Ok(())
+            })
+            .await?;
+    }
+
+    let base_mid = prepared.message_id.trim_matches(['<', '>']);
+    for (idx, bcc_del) in prepared.bcc_deliveries.iter().enumerate() {
+        let lower = bcc_del.recipient.email.trim().to_ascii_lowercase();
+        if sent_bcc.contains(&lower) {
+            continue;
+        }
+        let derived_mid = match base_mid.split_once('@') {
+            Some((local, domain)) => format!("{local}.bcc{idx}@{domain}"),
+            None => format!("{base_mid}.bcc{idx}@localhost"),
+        };
+        let rewritten = crate::mail_security::rewrite_headers_for_gmail_bcc(
+            &bcc_del.raw,
+            &bcc_del.recipient.email,
+            &derived_mid,
+        )?;
+        let bcc_sent = api.send_raw(&rewritten, None).await?;
+        // Clean up the redundant Bcc copy Gmail placed in SENT so only the
+        // single sender-readable primary message remains in Sent.
+        if let Some(bcc_msg_id) = bcc_sent.get("id").and_then(Value::as_str) {
+            let _ = api.trash_message(bcc_msg_id).await;
+        }
+        sent_bcc.insert(lower);
+        let action_id = action.id;
+        let recorded: Vec<String> = sent_bcc.iter().cloned().collect();
+        ctx.db
+            .write(move |conn| {
+                if let Some(mut cur) = repo::actions::get(conn, action_id)? {
+                    cur.payload["primarySent"] = serde_json::Value::Bool(primary_sent);
+                    cur.payload["sentBcc"] = serde_json::json!(recorded);
+                    repo::actions::set_payload(conn, action_id, &cur.payload)?;
+                }
+                Ok(())
+            })
+            .await?;
+    }
+
+    let final_sent = match primary_sent_value {
+        Some(v) => v,
+        None => api
+            .find_sent_by_message_id(&prepared.message_id)
+            .await?
+            .ok_or_else(|| {
+                CoreError::SendUncertain(
+                    "S/MIME split-Bcc message was sent; check Sent to reconcile".into(),
+                )
+            })?,
+    };
+    finalize_sent_draft(ctx, config, draft_id, final_sent, &prepared.message_id).await
 }
 
 /// Send a draft another of the user's devices scheduled, as Gmail keeps it:
@@ -4143,7 +4320,7 @@ async fn apply_action(
             if action.payload["asIs"].as_bool() == Some(true) {
                 return send_draft_as_is(ctx, config, api, draft_id).await;
             }
-            return send_remote_draft(ctx, config, api, draft_id).await;
+            return send_remote_draft(ctx, config, api, action, draft_id).await;
         }
         "gmail_label_create" => {
             let local_label_id = action.payload["labelId"]
