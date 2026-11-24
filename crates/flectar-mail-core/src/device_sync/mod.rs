@@ -794,10 +794,13 @@ impl Core {
                     Ok(outgoing) => {
                         crate::mail_security::protect_draft(
                             &self.db,
+                            &self.paths,
+                            self.credentials.clone(),
                             account_id,
                             draft_id,
                             outgoing.raw,
-                            outgoing.security_recipients,
+                            outgoing.to_cc_recipients,
+                            outgoing.bcc_recipients,
                         )
                         .await
                     }
@@ -808,11 +811,18 @@ impl Core {
                 hex(&sha2::Sha256::digest(raw)[..8])
             };
             let (mime, file, version) = match built {
-                Ok(raw) if raw.len() <= scheduled::MAX_SHARED_MESSAGE_BYTES => {
+                // Split-Bcc S/MIME encrypted scheduled sends stay on the
+                // originating device so every independent Bcc envelope is sent.
+                Ok(protected) if protected.has_split_bcc() => {
+                    (None, None, scheduled::LOCAL_ONLY.to_owned())
+                }
+                Ok(protected) if protected.primary_raw.len() <= scheduled::MAX_SHARED_MESSAGE_BYTES => {
+                    let raw = protected.primary_raw;
                     let version = version(&raw);
                     (Some(raw), None, version)
                 }
-                Ok(raw) if raw.len() <= scheduled::MAX_FILE_MESSAGE_BYTES => {
+                Ok(protected) if protected.primary_raw.len() <= scheduled::MAX_FILE_MESSAGE_BYTES => {
+                    let raw = protected.primary_raw;
                     match self.store_scheduled_file(client, &raw).await {
                         Ok(Some(file)) => (None, Some(file), version(&raw)),
                         Ok(None) => (None, None, scheduled::LOCAL_ONLY.to_owned()),

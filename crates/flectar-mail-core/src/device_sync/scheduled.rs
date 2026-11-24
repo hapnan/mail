@@ -338,7 +338,13 @@ fn materialize(conn: &Connection, send: &SyncedSend, mime: &[u8]) -> Result<Opti
         tracing::warn!("a shared message does not carry the Message-ID of its schedule");
         return Ok(None);
     }
-    let has_attachments = parsed.attachments.iter().any(|file| !file.is_inline);
+    let has_attachments = parsed.attachments.iter().any(|file| {
+        !file.is_inline
+            && !file
+                .mime_type
+                .as_deref()
+                .is_some_and(crate::mime::is_crypto_signature_part)
+    });
     let mut importer = crate::sync::ingest::Importer::new(conn, send.account_id)?;
     let imported = importer.insert(
         conn,
