@@ -1180,8 +1180,10 @@ pub(crate) struct Outgoing {
     pub raw: Vec<u8>,
     pub from: String,
     pub recipients: Vec<String>,
-    /// Whom mail security encrypts for.
-    pub security_recipients: Vec<Address>,
+    /// To + Cc recipients for primary encryption envelope & SMTP RCPT TO.
+    pub to_cc_recipients: Vec<Address>,
+    /// Bcc recipients for independent per-Bcc CMS envelopes.
+    pub bcc_recipients: Vec<Address>,
     attachment_count: usize,
 }
 
@@ -1303,13 +1305,8 @@ pub(crate) async fn build_outgoing(
         importance,
     };
     let attachment_count = out.attachments.len();
-    let security_recipients = out
-        .to
-        .iter()
-        .chain(out.cc)
-        .chain(out.bcc)
-        .cloned()
-        .collect();
+    let to_cc_recipients: Vec<Address> = out.to.iter().chain(out.cc).cloned().collect();
+    let bcc_recipients: Vec<Address> = out.bcc.to_vec();
     let (message_id, raw) = crate::mime::build_message_owned(out)?;
     let recipients = detail
         .to
@@ -1323,7 +1320,8 @@ pub(crate) async fn build_outgoing(
         raw,
         from: from.email,
         recipients,
-        security_recipients,
+        to_cc_recipients,
+        bcc_recipients,
         attachment_count,
     })
 }
@@ -1373,9 +1371,36 @@ async fn shared_outgoing(db: &crate::db::Db, account_id: i64, sync_id: &str) -> 
         raw,
         from,
         recipients,
-        security_recipients: Vec::new(),
+        to_cc_recipients: Vec::new(),
+        bcc_recipients: Vec::new(),
         attachment_count,
     })
+}
+
+async fn smtp_send_once(
+    ctx: &SyncCtx,
+    config: &AccountConfig,
+    auth: &mut smtp::SmtpAuth,
+    from: &str,
+    rcpts: &[String],
+    mime: &[u8],
+    deadline: Option<i64>,
+) -> Result<()> {
+    match smtp::send_raw_before(config, auth, from, rcpts, mime, deadline).await {
+        Err(CoreError::Auth(_)) if config.auth_kind == AuthKind::Oauth2 => {
+            tracing::info!(
+                account_id = config.id,
+                provider = ?config.provider,
+                "SMTP rejected cached OAuth token; refreshing once"
+            );
+            ctx.tokens.invalidate(config.id).await;
+            *auth = smtp::SmtpAuth::XOAuth2(
+                ctx.tokens.access_token(config.id, config.provider).await?,
+            );
+            smtp::send_raw_before(config, auth, from, rcpts, mime, deadline).await
+        }
+        result => result,
+    }
 }
 
 async fn send_action(
@@ -1407,18 +1432,30 @@ async fn send_action(
         raw,
         from,
         recipients,
-        security_recipients,
+        to_cc_recipients,
+        bcc_recipients,
         attachment_count,
     } = outgoing;
-    let raw = if shared {
-        raw
+    let protected = if shared {
+        crate::mail_security::ProtectedOutgoing::plain(raw)
     } else {
-        crate::mail_security::protect_draft(&ctx.db, config.id, draft_id, raw, security_recipients)
-            .await?
+        crate::mail_security::protect_draft(
+            &ctx.db,
+            &ctx.paths,
+            ctx.credentials.clone(),
+            config.id,
+            draft_id,
+            raw,
+            to_cc_recipients.clone(),
+            bcc_recipients,
+        )
+        .await?
     };
-    // Persist the exact protected MIME before SMTP. It gives retries a stable
-    // Message-ID and lets Sent filing run independently after delivery without
-    // retaining composer attachments or rebuilding encrypted content.
+    let raw = protected.primary_raw;
+    let bcc_deliveries = protected.bcc_deliveries;
+    // Persist the exact protected primary MIME before SMTP. It gives retries a
+    // stable Message-ID and lets Sent filing run independently after delivery
+    // without retaining composer attachments or rebuilding encrypted content.
     let msg_id_bare = msg_id.trim_matches(['<', '>']).to_string();
     let mail_dir = ctx.paths.mail_dir(config.id);
     let raw_path = mail_dir.join(format!("{draft_id}.outgoing.eml"));
@@ -1442,10 +1479,11 @@ async fn send_action(
         bytes = raw.len(),
         attachments = attachment_count,
         recipients = recipients.len(),
+        split_bcc = bcc_deliveries.len(),
         "smtp send: message built",
     );
 
-    let auth = smtp::account_auth(ctx, config).await?;
+    let mut auth = smtp::account_auth(ctx, config).await?;
 
     if recipients.is_empty() {
         return Err(CoreError::Smtp("no recipients".into()));
@@ -1474,27 +1512,79 @@ async fn send_action(
         already_sent,
         "smtp send: dispatching",
     );
+
     let submitted = if already_sent {
         Ok(())
+    } else if bcc_deliveries.is_empty() {
+        smtp_send_once(ctx, config, &mut auth, &from, &recipients, &raw, deadline).await
     } else {
-        match smtp::send_raw_before(config, &auth, &from, &recipients, &raw, deadline).await {
-            Err(CoreError::Auth(_)) if config.auth_kind == AuthKind::Oauth2 => {
-                // AUTH rejection happens before MAIL FROM/DATA, so it is safe
-                // to invalidate an unexpectedly stale provider token and retry
-                // the connection once without risking a duplicate delivery.
-                tracing::info!(
-                    account_id = config.id,
-                    provider = ?config.provider,
-                    "SMTP rejected cached OAuth token; refreshing once"
-                );
-                ctx.tokens.invalidate(config.id).await;
-                let retry_auth = smtp::SmtpAuth::XOAuth2(
-                    ctx.tokens.access_token(config.id, config.provider).await?,
-                );
-                smtp::send_raw_before(config, &retry_auth, &from, &recipients, &raw, deadline).await
+        // Split-Bcc S/MIME delivery with idempotent retry tracking:
+        // 1. Primary envelope sent strictly to To + Cc (if non-empty).
+        // 2. Each Bcc envelope sent strictly to its single Bcc RCPT TO.
+        let mut primary_sent = action.payload["primarySent"].as_bool().unwrap_or(false);
+        let mut sent_bcc: std::collections::HashSet<String> = action.payload["sentBcc"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_ascii_lowercase))
+            .collect();
+        let to_cc_rcpts: Vec<String> = to_cc_recipients
+            .iter()
+            .map(|a| a.email.clone())
+            .collect();
+        let mut outcome: Result<()> = Ok(());
+        if !primary_sent {
+            if !to_cc_rcpts.is_empty() {
+                outcome =
+                    smtp_send_once(ctx, config, &mut auth, &from, &to_cc_rcpts, &raw, deadline)
+                        .await;
             }
-            result => result,
+            if outcome.is_ok() {
+                primary_sent = true;
+                let action_id = action.id;
+                let _ = ctx
+                    .db
+                    .write(move |conn| {
+                        if let Some(mut cur) = repo::actions::get(conn, action_id)? {
+                            cur.payload["primarySent"] = serde_json::Value::Bool(true);
+                            repo::actions::set_payload(conn, action_id, &cur.payload)?;
+                        }
+                        Ok(())
+                    })
+                    .await;
+            }
         }
+        if outcome.is_ok() {
+            for bcc_del in &bcc_deliveries {
+                let lower = bcc_del.recipient.email.trim().to_ascii_lowercase();
+                if sent_bcc.contains(&lower) {
+                    continue;
+                }
+                let rcpt = [bcc_del.recipient.email.clone()];
+                if let Err(err) =
+                    smtp_send_once(ctx, config, &mut auth, &from, &rcpt, &bcc_del.raw, deadline)
+                        .await
+                {
+                    outcome = Err(err);
+                    break;
+                }
+                sent_bcc.insert(lower.clone());
+                let action_id = action.id;
+                let recorded: Vec<String> = sent_bcc.iter().cloned().collect();
+                let _ = ctx
+                    .db
+                    .write(move |conn| {
+                        if let Some(mut cur) = repo::actions::get(conn, action_id)? {
+                            cur.payload["primarySent"] = serde_json::Value::Bool(primary_sent);
+                            cur.payload["sentBcc"] = serde_json::json!(recorded);
+                            repo::actions::set_payload(conn, action_id, &cur.payload)?;
+                        }
+                        Ok(())
+                    })
+                    .await;
+            }
+        }
+        outcome
     };
     // Plain SMTP cannot list permitted From addresses, so the submission
     // outcome is the evidence shown next to the identity in settings.
