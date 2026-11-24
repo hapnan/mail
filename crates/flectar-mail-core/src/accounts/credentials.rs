@@ -70,6 +70,9 @@ pub enum Slot {
     /// The password of an account's SMTP server, when it signs in with its
     /// own username (#252).
     SmtpPassword,
+    /// Wrapping key for the local sealed S/MIME private key vault (stored under
+    /// account id 0). Private keys themselves never enter SQLite.
+    SmimeMasterKey,
 }
 
 impl Slot {
@@ -97,6 +100,7 @@ impl Slot {
             Slot::LibreTranslateKey => "libretranslate_key".into(),
             Slot::ProxyPassword => "proxy_password".into(),
             Slot::SmtpPassword => "smtp_password".into(),
+            Slot::SmimeMasterKey => "smime_master_key".into(),
         }
     }
 }
