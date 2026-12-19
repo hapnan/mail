@@ -1,4 +1,4 @@
-import { AccountMailPreferences } from "../components/account-mail-preferences.slint";
+import { AccountMailPreferences, MessageSecurityBar } from "../components/account-mail-preferences.slint";
 import { PopupMenu, PopupMenuEntry, PopupMenuSpace } from "../components/popup-menu.slint";
 import { ZoomControls } from "../components/zoom-controls.slint";
 import { HorizontalBox, ListView, ScrollView, VerticalBox } from "std-widgets.slint";
@@ -793,7 +793,7 @@ export component MailReadingPane inherits FocusScope {
         { id: "edit_as_new", title: @tr("Edit as new"), icon: @image-url("../icons/lucide/outline/compose.svg"), shortcut: KeyboardKeys.text(Shortcuts.edit-as-new), hidden: root.menu-draft, disabled: root.menu-send-off },
         { id: "star", title: root.selected_starred ? @tr("Remove star") : @tr("Star message"), icon: root.selected_starred ? @image-url("../icons/lucide/filled/star.svg") : @image-url("../icons/lucide/outline/star.svg"), shortcut: KeyboardKeys.text(Shortcuts.single-keys ? Shortcuts.toggle-star : Shortcuts.toggle-star-alternate), group: 1, hidden: root.menu-draft },
         { id: "labels", title: @tr("Manage labels"), icon: root.selected-account-uses-labels ? @image-url("../icons/lucide/filled/tag.svg") : @image-url("../icons/lucide/filled/file-directory.svg"), group: 1, hidden: root.menu-draft },
-        { id: "openpgp", title: @tr("Decrypt / verify OpenPGP"), icon: @image-url("../icons/lucide/outline/lock.svg"), group: 1, hidden: root.menu-draft },
+        { id: "security", title: @tr("Decrypt / verify message"), icon: @image-url("../icons/lucide/outline/lock.svg"), group: 1, hidden: root.menu-draft },
         { id: "print", title: @tr("Print message"), icon: @image-url("../icons/lucide/outline/printer.svg"), group: 2, hidden: root.menu-draft || !root.print_supported },
         { id: "browser", title: @tr("Open in browser"), icon: @image-url("../icons/lucide/outline/browser.svg"), group: 2, hidden: root.menu-draft },
         { id: "rendering_info", title: @tr("About email rendering"), icon: @image-url("../icons/lucide/outline/info.svg"), group: 2 },
@@ -1435,7 +1435,7 @@ export component MailReadingPane inherits FocusScope {
                                     root.label-search-query = "";
                                     root.search-mail-labels("");
                                     label-popup.show();
-                                } else if action == "openpgp" {
+                                } else if action == "security" {
                                     AccountMailPreferences.read-message();
                                 } else if action == "summarize" {
                                     AiSummary.summarize();
@@ -2201,6 +2201,16 @@ export component MailReadingPane inherits FocusScope {
                                                     ReaderControl { compact: root.compact; icon: @image-url("../icons/lucide/outline/chevron-up.svg"); tooltip-text: @tr("Previous match"); clicked => { EmailReader.find(EmailReader.query, -1); } }
                                                     ReaderControl { compact: root.compact; icon: @image-url("../icons/lucide/outline/chevron-down.svg"); tooltip-text: @tr("Next match"); clicked => { EmailReader.find(EmailReader.query, 1); } }
                                                     ReaderControl { compact: root.compact; icon: @image-url("../icons/lucide/outline/x.svg"); tooltip-text: @tr("Close find"); clicked => { EmailReader.find-open = false; } }
+                                                }
+                                                // Unified OpenPGP / S/MIME security indicator.
+                                                if AccountMailPreferences.message-security-state != "" && !root.selected_is_draft : HorizontalLayout {
+                                                    padding-left: root.card-notice-padding;
+                                                    padding-right: root.card-notice-padding;
+                                                    MessageSecurityBar {
+                                                        compact: root.compact;
+                                                        accent: root.accent;
+                                                        text-color: root.secondary-text;
+                                                    }
                                                 }
                                                 // A sender asked to be notified when the message is
                                                 // read (RFC 8098), and Settings says to ask.
