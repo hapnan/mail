@@ -114,6 +114,20 @@ const MIGRATIONS: &[Migration] = &[
     Migration::Plain(include_str!("migrations/089_files_of_sent_mail.sql")),
     Migration::Plain(include_str!("migrations/090_no_subject_threading.sql")),
     Migration::Plain(include_str!("migrations/091_label_keywords.sql")),
+    Migration::TableRebuild(include_str!("migrations/092_exchange_accounts.sql")),
+    Migration::Plain(include_str!("migrations/093_files_inside_files.sql")),
+    Migration::Plain(include_str!("migrations/094_contacts_read_again.sql")),
+    Migration::Plain(include_str!("migrations/095_jmap_contacts.sql")),
+    Migration::Plain(include_str!("migrations/096_jmap_contact_edits.sql")),
+    Migration::Plain(include_str!("migrations/097_jmap_contacts_switch.sql")),
+    Migration::Plain(include_str!("migrations/098_kept_contact_revisions.sql")),
+    Migration::Plain(include_str!("migrations/099_folder_refusals.sql")),
+    Migration::Plain(include_str!("migrations/100_exchange_mail.sql")),
+    Migration::Plain(include_str!("migrations/101_messages_inside_files.sql")),
+    Migration::Plain(include_str!("migrations/102_attached_messages_shown.sql")),
+    Migration::Plain(include_str!("migrations/103_ledger_new_mail.sql")),
+    Migration::Plain(include_str!("migrations/104_files_of_drafts.sql")),
+    Migration::Plain(include_str!("migrations/105_reply_to.sql")),
 ];
 pub const LATEST_VERSION: i64 = MIGRATIONS.len() as i64;
 
@@ -132,6 +146,7 @@ fn convert(conn: &Connection, version: i64) -> Result<()> {
             recount_files(conn)
         }
         91 => rekey_labels(conn),
+        94 | 95 => super::repo::contact_entries::read_again(conn),
         _ => Ok(()),
     }
 }
@@ -197,14 +212,15 @@ fn reads_as_quoted_printable(text: &str) -> bool {
 
 /// Recounts the paperclip of each message whose stored files describe it as
 /// it is, by the rule that leaves out only the images a body shows
-/// ([`super::repo::is_a_file!`]), and the conversations' file counts with
-/// it. A JMAP message's files can describe a version it no longer is until
+/// ([`super::repo::is_a_file_part!`], the rule of 083 and 089, before
+/// attachments held files of their own), and the conversations' file counts
+/// with it. A JMAP message's files can describe a version it no longer is until
 /// they're listed again, and a draft's files may be staged here instead.
 fn recount_files(conn: &Connection) -> Result<()> {
     conn.execute_batch(concat!(
         "UPDATE messages SET has_attachments = EXISTS (
              SELECT 1 FROM attachments a WHERE a.message_id = messages.id AND ",
-        super::repo::is_a_file!("a"),
+        super::repo::is_a_file_part!("a"),
         ")
          WHERE is_draft = 0
            AND EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = messages.id)
@@ -212,7 +228,7 @@ fn recount_files(conn: &Connection) -> Result<()> {
                 OR body_state = 'cached')
            AND has_attachments IS NOT EXISTS (
                SELECT 1 FROM attachments a WHERE a.message_id = messages.id AND ",
-        super::repo::is_a_file!("a"),
+        super::repo::is_a_file_part!("a"),
         ");
          UPDATE threads SET attachment_count = (
              SELECT COUNT(*) FROM messages m
@@ -442,6 +458,12 @@ pub fn run(conn: &mut Connection) -> Result<()> {
     upgrade_to(conn, LATEST_VERSION)
 }
 
+/// Bring a store to `version` and no further: the schema an older build
+/// left a store at.
+pub(crate) fn run_to(conn: &mut Connection, version: i64) -> Result<()> {
+    upgrade_to(conn, version)
+}
+
 fn upgrade_to(conn: &mut Connection, latest: i64) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version > LATEST_VERSION {
@@ -634,6 +656,7 @@ mod tests {
             "app_settings",
             "auto_replies",
             "attachment_files_fts",
+            "attachment_messages",
             "attachment_text_fts",
             "attachments",
             "blocked_senders",
@@ -654,10 +677,16 @@ mod tests {
             "device_sync_outbox",
             "draft_attachments",
             "drafts_meta",
+            "ews_folders",
+            "ews_sync_state",
             "folders",
             "gmail_labels",
             "gmail_sync_state",
             "html_bodies_to_read_again",
+            "jmap_address_books",
+            "jmap_card_books",
+            "jmap_cards",
+            "jmap_contact_accounts",
             "jmap_full_sync_stored",
             "jmap_sync_state",
             "labels",
@@ -693,6 +722,7 @@ mod tests {
             "synced_sends",
             "synced_snoozes",
             "threads",
+            "written_bodies",
         ]
         .into_iter()
         .map(str::to_owned)
@@ -723,6 +753,10 @@ mod tests {
         );
         assert_eq!(
             index_columns("idx_messages_gmail_pending_body"),
+            ["account_id", "date", "id"]
+        );
+        assert_eq!(
+            index_columns("idx_messages_ews_pending_body"),
             ["account_id", "date", "id"]
         );
         assert_eq!(index_columns("idx_contacts_unfolded"), ["id"]);
@@ -2070,6 +2104,111 @@ mod tests {
     }
 
     #[test]
+    fn exchange_accounts_keep_their_web_services_address() {
+        let mut conn = staged(91);
+        seed_mail_graph(&conn);
+        conn.execute(
+            "INSERT INTO accounts (
+               id, email, provider, auth_kind, mail_protocol, username, jmap_url,
+               incoming_host, incoming_port, smtp_host, smtp_port, created_at, settings_json
+             ) VALUES (2, 'jmap@example.test', 'generic', 'password', 'jmap', 'jmap',
+                       'https://jmap.example.test', '', 0, '', 0, 2, '{}')",
+            [],
+        )
+        .unwrap();
+        let dependents = account_dependents(&conn);
+        let before: Vec<(i64, Option<String>, String)> = conn
+            .prepare("SELECT id, sync_id, jmap_url FROM accounts ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+
+        upgrade_to(&mut conn, 92).unwrap();
+
+        assert_eq!(account_dependents(&conn), dependents);
+        let after: Vec<(i64, Option<String>, String, String)> = conn
+            .prepare("SELECT id, sync_id, jmap_url, ews_url FROM accounts ORDER BY id")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            after,
+            before
+                .into_iter()
+                .map(|(id, sync_id, jmap_url)| (id, sync_id, jmap_url, String::new()))
+                .collect::<Vec<_>>()
+        );
+
+        let insert = |id: i64, provider: &str, protocol: &str, ews_url: &str| {
+            conn.execute(
+                "INSERT INTO accounts (
+                   id, email, provider, auth_kind, mail_protocol, username, ews_url,
+                   incoming_host, incoming_port, smtp_host, smtp_port, created_at,
+                   settings_json
+                 ) VALUES (?1, ?1 || '@example.test', ?2, 'password', ?3, 'me', ?4, '', 0,
+                           '', 0, 0, '{}')",
+                params![id, provider, protocol, ews_url],
+            )
+        };
+        let ews = "https://mail.example.test/EWS/Exchange.asmx";
+        insert(3, "generic", "exchange", ews).unwrap();
+        for (id, provider, protocol, ews_url) in [
+            (10, "generic", "exchange", ""),
+            (11, "generic", "imap", ews),
+            (12, "microsoft", "exchange", ews),
+            (13, "gmail", "exchange", ews),
+        ] {
+            assert!(
+                insert(id, provider, protocol, ews_url).is_err(),
+                "{provider}/{protocol} with {ews_url:?} must be rejected"
+            );
+        }
+        let (sync_id, learning): (Option<String>, i64) = conn
+            .query_row(
+                "SELECT sync_id, (SELECT COUNT(*) FROM contact_learning_state
+                                  WHERE account_id = 3)
+                 FROM accounts WHERE id = 3",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(sync_id.is_some(), "the sync id trigger is recreated");
+        assert_eq!(learning, 1, "the contact learning trigger is recreated");
+        conn.execute(
+            "INSERT INTO contact_entries (
+               id, document, name, email, phone, company, job_title, website, birthday,
+               postal_address, notes, tags, folded
+             ) VALUES (1, '{}', 'Ana', 'ana@example.test', '', '', '', '', '', '', '', '',
+                       'ana')",
+            [],
+        )
+        .unwrap();
+        let directory: Vec<i64> = conn
+            .prepare("SELECT account_id FROM directory_accounts ORDER BY account_id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            directory,
+            [1, 2, 3],
+            "the directory view reads the new table"
+        );
+        let enforced: bool = conn
+            .pragma_query_value(None, "foreign_keys", |row| row.get(0))
+            .unwrap();
+        assert!(enforced);
+        assert_eq!(foreign_key_violations(&conn).unwrap(), 0);
+    }
+
+    #[test]
     fn upgrade_drops_search_entries_of_removed_mail() {
         let mut conn = staged(21);
         seed_mail_graph(&conn);
@@ -2823,6 +2962,61 @@ mod tests {
         assert_eq!(counts, [(1, 0), (2, 2)]);
     }
 
+    /// The Gmail sync of an older version cleared the paperclip of a draft.
+    #[test]
+    fn drafts_with_files_get_their_paperclip_back() {
+        let mut conn = staged(103);
+        seed_mail_graph(&conn);
+        conn.execute_batch(
+            "INSERT INTO threads (id, account_id, subject_norm, attachment_count)
+             VALUES (2, 1, 'synced', 0), (3, 1, 'no files', 0), (4, 1, 'received', 0);
+             INSERT INTO messages (id, account_id, thread_id, folder_id, subject, date,
+                                   has_attachments, is_draft, jmap_id, jmap_blob_id,
+                                   jmap_attachments_blob_id)
+             VALUES (2, 1, 1, 1, 'Files from the composer', 2, 0, 1, NULL, NULL, NULL),
+                    (3, 1, 2, 1, 'Files from sync', 3, 0, 1, NULL, NULL, NULL),
+                    (4, 1, 3, 1, 'No files', 4, 0, 1, NULL, NULL, NULL),
+                    (5, 1, 3, 1, 'A logo in the text', 5, 0, 1, NULL, NULL, NULL),
+                    (6, 1, 3, 1, 'Files of an older version', 6, 0, 1, 'e6', 'b6', 'old'),
+                    (7, 1, 4, 1, 'Received', 7, 0, 0, NULL, NULL, NULL);
+             INSERT INTO draft_attachments (draft_id, file_path, filename)
+             VALUES (2, '/staging/offer.pdf', 'offer.pdf'), (2, '/staging/plan.txt', 'plan.txt');
+             INSERT INTO attachments (message_id, filename, mime_type, content_id, is_inline)
+             VALUES (3, 'offer.pdf', 'application/pdf', NULL, 0),
+                    (5, 'logo.png', 'image/png', 'logo', 1),
+                    (6, 'offer.pdf', 'application/pdf', NULL, 0),
+                    (7, 'offer.pdf', 'application/pdf', NULL, 0);",
+        )
+        .unwrap();
+        upgrade_to(&mut conn, 104).unwrap();
+        let pairs = |sql: &str| -> Vec<(i64, i64)> {
+            conn.prepare(sql)
+                .unwrap()
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        // Only drafts change: received mail had its recounts in 083 and 089.
+        assert_eq!(
+            pairs("SELECT id, has_attachments FROM messages ORDER BY id"),
+            [(1, 0), (2, 1), (3, 1), (4, 0), (5, 0), (6, 0), (7, 0)]
+        );
+        assert_eq!(
+            pairs("SELECT id, attachment_count FROM threads ORDER BY id"),
+            [(1, 1), (2, 1), (3, 0), (4, 0)]
+        );
+
+        // The list shows the paperclip and the files.
+        run(&mut conn).unwrap();
+        let rows = super::super::repo::threads::get_message_summaries(&conn, &[2, 3]).unwrap();
+        let files = rows
+            .iter()
+            .map(|row| (row.has_attachments, row.attachment_total))
+            .collect::<Vec<_>>();
+        assert_eq!(files, [(true, 2), (true, 1)]);
+    }
+
     #[test]
     fn labels_whose_keywords_no_server_takes_get_new_ones() {
         let mut conn = staged(90);
@@ -3018,6 +3212,53 @@ mod tests {
                 [],
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn issue_257_attached_messages_upgrade_marks_their_files_and_reads_bodies_again() {
+        let mut conn = staged(101);
+        seed_mail_graph(&conn);
+        conn.execute_batch(
+            "INSERT INTO messages (id, account_id, thread_id, folder_id, subject, date,
+                                   body_state, is_draft)
+             VALUES (2, 1, 1, 1, 'Fwd', 2, 'cached', 0),
+                    (3, 1, 1, 1, 'Draft', 3, 'cached', 1),
+                    (4, 1, 1, 1, 'Plain', 4, 'cached', 0);
+             INSERT INTO attachments (id, message_id, part_id, imap_section, parent_id,
+                                      filename, mime_type)
+             VALUES (1, 2, '1', NULL, NULL, 'Fwd.eml', 'message/rfc822'),
+                    (2, 2, '1.0', NULL, NULL, 'a.pdf', 'application/pdf'),
+                    (3, 2, NULL, '3', NULL, 'Other.eml', 'MESSAGE/RFC822'),
+                    (4, 2, NULL, '3.2', NULL, 'b.pdf', 'application/pdf'),
+                    (5, 2, NULL, '4', NULL, 'c.pdf', 'application/pdf'),
+                    (6, 2, '5', NULL, NULL, 'mail.msg', 'application/vnd.ms-outlook'),
+                    (7, 2, '0', NULL, 6, 'Held.eml', 'message/rfc822'),
+                    (8, 2, '0.0', NULL, 6, 'd.pdf', 'application/pdf'),
+                    (9, 4, '1.1', NULL, NULL, 'e.pdf', 'application/pdf'),
+                    (10, 3, '1', NULL, NULL, 'Kept.eml', 'message/rfc822');",
+        )
+        .unwrap();
+        upgrade_to(&mut conn, 102).unwrap();
+        let ids = |sql: &str| -> Vec<i64> {
+            conn.prepare(sql)
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        // The files numbered after a message, by its part or its IMAP
+        // section, and those of the message an Outlook message file holds.
+        // A multipart's parts aren't inside a message.
+        assert_eq!(
+            ids("SELECT id FROM attachments WHERE inside_message = 1 ORDER BY id"),
+            [2, 4, 8]
+        );
+        // A draft keeps what was written here.
+        assert_eq!(
+            ids("SELECT message_id FROM bodies_to_read_again ORDER BY message_id"),
+            [2]
         );
     }
 }

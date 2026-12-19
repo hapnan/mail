@@ -245,6 +245,14 @@ impl HostRef {
         }
     }
 
+    pub(super) fn recipient_chips(&self) -> RecipientChips<'_> {
+        match self {
+            HostRef::Main(app) => app.global::<RecipientChips>(),
+            #[cfg(desktop)]
+            HostRef::Window(window) => window.global::<RecipientChips>(),
+        }
+    }
+
     fn window(&self) -> &slint::Window {
         match self {
             HostRef::Main(app) => app.window(),
@@ -627,6 +635,8 @@ fn new_window(app: &AppWindow) -> Option<Host> {
         }
     };
     copy_appearance(app, &window);
+    #[cfg(system_symbols)]
+    crate::look::apple::show(&window);
     crate::date_fields_ui::install(&window, crate::date_format::current);
     crate::date_fields_ui::set_today(&window, chrono::Local::now().date_naive());
     crate::installed_fonts::connect(&window);
@@ -1120,11 +1130,14 @@ impl Composers {
             });
         // What the reader shows of the message, which a reply quotes. Plain
         // text shows its quotes as bars without their quote marks, so a reply
-        // quotes the text as it was written instead, marks and all (#544).
+        // quotes the text as it was written instead, marks and all (#544),
+        // as it does when the reader shows messages it carries below that
+        // (#257).
         let shown_text = reader
             .host(&self.app)
             .and_then(|host| host.upgrade())
             .filter(|host| !(host.email().get_plain_text() && !source.text_body.trim().is_empty()))
+            .filter(|_| !source.shows_messages)
             .map(|host| host.ui().get_selected_plain_text())
             .unwrap_or_default();
         let prepared =
@@ -2429,6 +2442,7 @@ impl ComposeSession {
             Some(session) => session.select_contact(index, recipients),
             None => recipients,
         });
+        crate::recipient_chips::install(&host.recipient_chips());
         let weak = self.reference();
         ui.on_refresh_templates(move || {
             if let Some(session) = weak.upgrade() {
@@ -3767,12 +3781,8 @@ impl ComposeSession {
         for path in paths {
             // Plain text holds no pictures, so they're attached.
             let image = (is_image_name(&path) && !self.plain_text.get())
-                .then(|| std::fs::metadata(&path).ok())
+                .then(|| read_image_file(&path, self.remaining_image_budget()))
                 .flatten()
-                .filter(|metadata| {
-                    metadata.is_file() && metadata.len() <= MAX_COMPOSE_ATTACHMENT_BYTES
-                })
-                .and_then(|_| std::fs::read(&path).ok())
                 .and_then(|bytes| crate::rich_compose::InlineImage::from_file_bytes(bytes, ""));
             match image {
                 Some(image) => {
@@ -3841,10 +3851,7 @@ impl ComposeSession {
             };
             for document in documents {
                 let name = document.name().unwrap_or_default();
-                let image = std::fs::metadata(document.path())
-                    .ok()
-                    .filter(|metadata| metadata.len() <= MAX_COMPOSE_ATTACHMENT_BYTES)
-                    .and_then(|_| std::fs::read(document.path()).ok())
+                let image = read_image_file(document.path(), session.remaining_image_budget())
                     .map(|bytes| crate::rich_compose::InlineImage::from_file_bytes(bytes, ""));
                 match image {
                     Some(Some(image)) => {
@@ -3868,25 +3875,25 @@ impl ComposeSession {
         });
     }
 
+    /// How many more bytes of pictures and attachments the message can carry.
+    fn remaining_image_budget(&self) -> u64 {
+        let files = self
+            .files
+            .borrow()
+            .iter()
+            .map(|file| file.size)
+            .sum::<u64>();
+        MAX_COMPOSE_ATTACHMENT_BYTES
+            .saturating_sub(files.saturating_add(self.photos.image_bytes(&self.document.borrow())))
+    }
+
     /// Puts an image in the text at the caret, unless it would take the message's images and
     /// attachments past what a message carries. Returns whether it went in.
     fn insert_image(&self, image: crate::rich_compose::InlineImage) -> bool {
         let Some(host) = self.host() else {
             return false;
         };
-        let fits = {
-            let files = self
-                .files
-                .borrow()
-                .iter()
-                .map(|file| file.size)
-                .sum::<u64>();
-            files
-                .saturating_add(self.photos.image_bytes(&self.document.borrow()))
-                .saturating_add(image.data.len() as u64)
-                <= MAX_COMPOSE_ATTACHMENT_BYTES
-        };
-        if !fits {
+        if image.data.len() as u64 > self.remaining_image_budget() {
             host.ui().set_notice(
                 UiMessage::plain("Images and attachments can take up to 25 MB in all."),
                 true,
@@ -3936,20 +3943,32 @@ impl ComposeSession {
         let request: documents::DocumentFuture<FetchedFiles> = Box::pin(async move {
             let mut fetched = Vec::with_capacity(attachments.len());
             for attachment in attachments {
-                let name = attachment
-                    .filename
-                    .clone()
-                    .unwrap_or_else(|| "attachment".into());
-                fetched.push(match core.attachment_path(attachment.id).await {
-                    Ok(path) => {
-                        let size = tokio::fs::metadata(&path)
-                            .await
-                            .map(|metadata| metadata.len())
-                            .unwrap_or_default();
-                        Ok((PathBuf::from(path), name, size))
+                // A winmail.dat goes as the files inside it, and an Outlook
+                // message file as the message it holds (#257).
+                let files = if attachment.holds_files {
+                    match core.files_inside(attachment.id).await {
+                        Ok(files) => files,
+                        Err(_) => vec![attachment],
                     }
-                    Err(error) => Err(format!("{name}: {error}")),
-                });
+                } else {
+                    vec![attachment]
+                };
+                for attachment in files {
+                    let name = attachment
+                        .filename
+                        .clone()
+                        .unwrap_or_else(|| "attachment".into());
+                    fetched.push(match core.attachment_path(attachment.id).await {
+                        Ok(path) => {
+                            let size = tokio::fs::metadata(&path)
+                                .await
+                                .map(|metadata| metadata.len())
+                                .unwrap_or_default();
+                            Ok((PathBuf::from(path), name, size))
+                        }
+                        Err(error) => Err(format!("{name}: {error}")),
+                    });
+                }
             }
             Ok(fetched)
         });
@@ -4558,8 +4577,8 @@ impl ComposeSession {
         let core = composers.core();
         let account_id = i64::from(ui.get_account_id());
         let to = ui.get_to();
-        let recipient = crate::mail::recipient_entries(&to)
-            .find_map(|item| crate::mail::parse_address(item).ok())
+        let recipient = crate::recipient_field::recipient_entries(&to)
+            .find_map(|item| crate::recipient_field::parse_address(item).ok())
             .map_or_else(placeholders::Person::default, |address| {
                 let name = address.name.clone().or_else(|| {
                     let contacts = composers
@@ -5115,6 +5134,28 @@ struct NewAttachment {
     import: Option<documents::ImportedDocument>,
 }
 
+/// Reads the picture at `path` into memory only when it is a regular file whose size, and
+/// the bytes actually read, fit in the message's remaining `max_bytes`. A pipe or a device
+/// does not make the app wait.
+fn read_image_file(path: &std::path::Path, max_bytes: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    let file = options.open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > max_bytes {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    limited.read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= max_bytes).then_some(bytes)
+}
+
 /// What adding files did, and whether that's an error: none of them went in.
 fn attachments_notice(added: usize, skipped: usize) -> (UiMessage, bool) {
     if skipped == 0 {
@@ -5582,6 +5623,36 @@ mod tests {
         assert_eq!(review.reviewing.get(), None);
         assert_eq!(open_windows(), 0);
         assert_eq!(main.get_subject(), "Mine");
+    }
+
+    #[test]
+    fn inline_images_are_read_only_within_the_remaining_budget() {
+        let files = tempfile::tempdir().unwrap();
+        let image = files.path().join("image.png");
+        std::fs::write(&image, b"data").unwrap();
+        assert_eq!(read_image_file(&image, 4), Some(b"data".to_vec()));
+        assert_eq!(read_image_file(&image, 3), None);
+        assert_eq!(read_image_file(files.path(), 64), None);
+        assert_eq!(read_image_file(&files.path().join("missing"), 64), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_named_like_a_picture_is_not_waited_on() {
+        use std::os::unix::ffi::OsStrExt;
+        let files = tempfile::tempdir().unwrap();
+        let pipe = files.path().join("image.png");
+        let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a NUL-terminated path and a mode.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        // Opening a pipe with no writer waits for one, so a regression would
+        // hang: fail instead.
+        let (sender, outcome) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sender.send(read_image_file(&pipe, 64)));
+        assert_eq!(
+            outcome.recv_timeout(std::time::Duration::from_secs(10)),
+            Ok(None)
+        );
     }
 
     #[cfg(desktop)]
@@ -6243,6 +6314,7 @@ mod tests {
             username: "me@example.test".into(),
             jmap_url: String::new(),
             jmap_account_id: None,
+            ews_url: String::new(),
             incoming_host: "imap.example.test".into(),
             incoming_port: 993,
             smtp_host: "smtp.example.test".into(),

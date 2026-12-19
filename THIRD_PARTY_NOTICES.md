@@ -17,13 +17,13 @@ documented in [`patches/slint-winit/README.md`](patches/slint-winit/README.md).
 The locally patched `i-slint-backend-android-activity` 1.19.1 crate likewise
 retains its upstream license texts in
 [`crates/i-slint-backend-android-activity/LICENSES`](crates/i-slint-backend-android-activity/LICENSES),
-and its patches, Back as a close request and the text menu of read-only text,
-are documented in
+and its patches, Back as a close request, the text menu of read-only text, and
+a touch held back outside an open popup, are documented in
 [`patches/slint-android-activity/README.md`](patches/slint-android-activity/README.md).
 The locally patched `i-slint-renderer-software` 1.19.1 crate retains its
 upstream license texts in
 [`crates/i-slint-renderer-software/LICENSES`](crates/i-slint-renderer-software/LICENSES),
-and its local patch is documented in
+and its local patches are documented in
 [`patches/slint-renderer-software/README.md`](patches/slint-renderer-software/README.md).
 The locally patched `i-slint-core` 1.19.1 crate retains its upstream license
 texts in [`crates/i-slint-core/LICENSES`](crates/i-slint-core/LICENSES), and its
@@ -40,6 +40,16 @@ crate retains its license texts in
 source is <https://github.com/linebender/vello>. Its bitmap strike fix, source
 checksum, and removal condition are documented in
 [`patches/vello/README.md`](patches/vello/README.md).
+
+## winit
+
+Slint's winit backend opens and drives windows through the locally patched
+`winit` 0.30.13 crate, copyright © the winit contributors and used under the
+Apache-2.0 license, whose text it retains in
+[`crates/winit/LICENSE`](crates/winit/LICENSE). The upstream source is
+<https://github.com/rust-windowing/winit>. Its macOS accent menu fix, source
+checksum, and removal condition are documented in
+[`patches/winit/README.md`](patches/winit/README.md).
 
 ## smithay-clipboard
 
@@ -60,8 +70,8 @@ retains its license texts in
 [`crates/jmap-client/LICENSE-MIT`](crates/jmap-client/LICENSE-MIT) and
 [`crates/jmap-client/LICENSE-APACHE`](crates/jmap-client/LICENSE-APACHE). The
 upstream source is <https://github.com/stalwartlabs/jmap-client>. Its proxy,
-TLS, compression, null removal and crypto library patches, source checksum,
-and removal condition are documented in
+TLS, compression, null removal, crypto library and capability patches, source
+checksum, and removal condition are documented in
 [`patches/jmap-client/README.md`](patches/jmap-client/README.md).
 
 ## web_atoms
@@ -102,7 +112,7 @@ crate, which finds and matches fonts. It is copyright © the Parley Authors and,
 like Parley, used under the Apache-2.0 option, whose text it retains in
 [`crates/fontique/LICENSE-APACHE`](crates/fontique/LICENSE-APACHE). The upstream
 source is <https://github.com/linebender/parley>. The source checksum, the
-patch, and its removal condition are documented in
+patches, and their removal conditions are documented in
 [`patches/fontique/README.md`](patches/fontique/README.md).
 
 ## Candle
@@ -135,6 +145,25 @@ notices and license texts; the Apache-2.0 license is also included in
 | percent-encoding | 2.3.2 | [servo/rust-url](https://github.com/servo/rust-url/) | Fragment and mailto decoding |
 | base64 | 0.22.1 | [marshallpierce/rust-base64](https://github.com/marshallpierce/rust-base64) | Export CSP hash encoding |
 | jpeg-decoder | 0.3.2 | [image-rs/jpeg-decoder](https://github.com/image-rs/jpeg-decoder) | Bounded native JPEG downsampling for email images |
+
+## Spell checking
+
+On Linux, Flectar Mail checks spelling with the locally patched `spellbook`
+0.4.2 crate, used under the MPL-2.0 license, whose text it retains in
+[`crates/spellbook/LICENSE`](crates/spellbook/LICENSE) and packages include as
+[`LICENSES/Spellbook-MPL-2.0.txt`](LICENSES/Spellbook-MPL-2.0.txt). The
+upstream source is <https://github.com/helix-editor/spellbook>. Its word index
+patch, source checksum, and verification are documented in
+[`patches/spellbook/README.md`](patches/spellbook/README.md).
+
+Tests and benchmarks read the Hunspell dictionaries in
+`crates/spellbook/vendor`, which no package includes. Their licenses and
+provenance notes are kept with them:
+
+| Files | Source | Licenses |
+| --- | --- | --- |
+| `crates/spellbook/vendor/en_US` | [JetBrains/hunspell-dictionaries](https://github.com/JetBrains/hunspell-dictionaries) | GPL 2.0 ([`license.txt`](crates/spellbook/vendor/en_US/license.txt)) and WordNet 2.1 ([`WordNet_license.txt`](crates/spellbook/vendor/en_US/WordNet_license.txt)) |
+| `crates/spellbook/vendor/fr_FR` | Dictionnaires orthographiques français 7.0, Olivier R., [Grammalecte](https://grammalecte.net/) | MPL-2.0 ([`license.txt`](crates/spellbook/vendor/fr_FR/license.txt)) |
 
 ## PDF preview
 
@@ -199,6 +228,23 @@ created for Flectar Mail from the same 24px Lucide geometry. Lucide is licensed
 under the ISC License, with Feather-derived icons covered by the MIT License.
 Both notices are retained in `ui/icons/lucide/LICENSE`. Source mappings are
 recorded in `ui/icons/lucide/sources.json` and `ui/icons/lucide/solid_recipes.py`.
+
+## Fluent UI System Icons
+
+The icons of the Windows-style look in `ui/icons/fluent` are Microsoft's
+[Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons),
+unchanged from `@fluentui/svg-icons` 1.1.348 and licensed under the MIT
+License. The notice is retained in `ui/icons/fluent/LICENSE`, and
+`ui/icons/fluent/sources.json` records which Fluent file each one is.
+
+## Material Symbols
+
+The icons of the Material-style look in `ui/icons/material` are Google's
+[Material Symbols](https://github.com/google/material-design-icons),
+unchanged from that repository at commit
+`10ecc14790612ca8fd164e3f4ffe9c16fc50d5b7` and licensed under the Apache
+License 2.0. The license is retained in `ui/icons/material/LICENSE`, and
+`ui/icons/material/sources.json` records which Material file each one is.
 
 ## Google Sans Flex
 

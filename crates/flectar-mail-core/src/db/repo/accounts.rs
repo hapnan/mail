@@ -47,6 +47,7 @@ fn config_from_row(row: &Row) -> rusqlite::Result<AccountConfig> {
         username: row.get("username")?,
         jmap_url: row.get("jmap_url")?,
         jmap_account_id: row.get("jmap_account_id")?,
+        ews_url: row.get("ews_url")?,
         incoming_host: row.get("incoming_host")?,
         incoming_port: row.get("incoming_port")?,
         smtp_host: row.get("smtp_host")?,
@@ -74,7 +75,7 @@ pub fn list(conn: &Connection) -> Result<Vec<Account>> {
 pub fn list_configs(conn: &Connection) -> Result<Vec<AccountConfig>> {
     let mut stmt = conn.prepare(
         "SELECT id, email, display_name, name, avatar_url, provider, auth_kind,
-                mail_protocol, username, jmap_url, jmap_account_id, incoming_host,
+                mail_protocol, username, jmap_url, jmap_account_id, ews_url, incoming_host,
                 incoming_port, smtp_host, smtp_port, settings_json
          FROM accounts
          WHERE sync_state <> ?1 AND mail_protocol <> 'local'
@@ -89,7 +90,7 @@ pub fn list_configs(conn: &Connection) -> Result<Vec<AccountConfig>> {
 pub fn get_config(conn: &Connection, id: i64) -> Result<Option<AccountConfig>> {
     let mut stmt = conn.prepare(
         "SELECT id, email, display_name, name, avatar_url, provider, auth_kind,
-                mail_protocol, username, jmap_url, jmap_account_id, incoming_host,
+                mail_protocol, username, jmap_url, jmap_account_id, ews_url, incoming_host,
                 incoming_port, smtp_host, smtp_port, settings_json
          FROM accounts WHERE id = ?1 AND mail_protocol <> 'local'",
     )?;
@@ -195,10 +196,44 @@ pub struct NewAccount<'a> {
     pub username: &'a str,
     pub jmap_url: &'a str,
     pub jmap_account_id: Option<&'a str>,
+    pub ews_url: &'a str,
     pub incoming_host: &'a str,
     pub incoming_port: u16,
     pub smtp_host: &'a str,
     pub smtp_port: u16,
+}
+
+/// The key in `app_settings` of the highest number of an account that a
+/// start over could not keep (`crate::start_over`).
+pub(crate) const NUMBERS_TAKEN: &str = "accounts.numbers_taken";
+
+/// The number a new account gets: the one above every account's, as SQLite
+/// would give it, above every number of an account that a start over could
+/// not keep, and above that of every account whose removal has not come to
+/// its end. What such an account left outside the store is named by its
+/// number until a launch has removed it, and what is left to do of a removal
+/// is done to whatever account has the number then.
+pub(super) fn next_id(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row(
+        "SELECT MAX(COALESCE((SELECT MAX(id) FROM accounts), 0),
+                    COALESCE((SELECT CAST(value AS INTEGER) FROM app_settings
+                              WHERE key = ?1), 0),
+                    COALESCE((SELECT MAX(account_id) FROM cross_store_operations
+                              WHERE kind = 'remove_account'), 0)) + 1",
+        [NUMBERS_TAKEN],
+        |row| row.get(0),
+    )?)
+}
+
+/// No new account gets a number up to `number` from now on.
+pub(crate) fn numbers_taken_up_to(conn: &Connection, number: i64) -> Result<()> {
+    conn.execute(
+        "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value
+         WHERE CAST(excluded.value AS INTEGER) > CAST(app_settings.value AS INTEGER)",
+        params![NUMBERS_TAKEN, number.to_string()],
+    )?;
+    Ok(())
 }
 
 pub fn insert(conn: &Connection, a: &NewAccount, settings: &AccountSettings) -> Result<i64> {
@@ -216,7 +251,9 @@ pub fn insert_with_sync_state(
     // the UI must not offer a mutation the server may reject. Other
     // protocols validate the operation when it is attempted.
     let can_create_top_level_mailbox = match a.mail_protocol {
-        MailProtocol::Gmail | MailProtocol::Imap | MailProtocol::Pop3 => true,
+        MailProtocol::Gmail | MailProtocol::Imap | MailProtocol::Pop3 | MailProtocol::Exchange => {
+            true
+        }
         MailProtocol::Jmap => false,
         MailProtocol::Local => {
             return Err(crate::error::CoreError::Other(
@@ -224,14 +261,15 @@ pub fn insert_with_sync_state(
             ));
         }
     };
+    let id = next_id(conn)?;
     conn.execute(
         "INSERT INTO accounts (email, display_name, avatar_url, provider, auth_kind, mail_protocol, username,
-                               jmap_url, jmap_account_id,
+                               jmap_url, jmap_account_id, ews_url,
                                incoming_host, incoming_port, smtp_host, smtp_port, created_at,
                                sort_order, settings_json, sync_state,
-                               can_create_top_level_mailbox)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,
-                 COALESCE((SELECT MAX(sort_order) + 1 FROM accounts), 0), ?15, ?16, ?17)",
+                               can_create_top_level_mailbox, id)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,
+                 COALESCE((SELECT MAX(sort_order) + 1 FROM accounts), 0), ?16, ?17, ?18, ?19)",
         params![
             a.email,
             a.display_name,
@@ -242,6 +280,7 @@ pub fn insert_with_sync_state(
             a.username,
             a.jmap_url,
             a.jmap_account_id,
+            a.ews_url,
             a.incoming_host,
             a.incoming_port,
             a.smtp_host,
@@ -250,6 +289,7 @@ pub fn insert_with_sync_state(
             settings_json,
             sync_state,
             can_create_top_level_mailbox,
+            id,
         ],
     )?;
     let account_id = conn.last_insert_rowid();
@@ -263,7 +303,7 @@ pub fn insert_with_sync_state(
     match a.mail_protocol {
         MailProtocol::Pop3 => super::pop3::create_account_state(conn, account_id)?,
         // Folders come from the server.
-        MailProtocol::Gmail | MailProtocol::Imap | MailProtocol::Jmap => {}
+        MailProtocol::Gmail | MailProtocol::Imap | MailProtocol::Jmap | MailProtocol::Exchange => {}
         MailProtocol::Local => unreachable!("refused above"),
     }
     Ok(account_id)
@@ -322,6 +362,13 @@ pub fn update_password(conn: &Connection, id: i64, a: &NewAccount) -> Result<()>
             "an account can't switch between POP3 and IMAP or JMAP".into(),
         ));
     }
+    // Nothing matches the mail of an Exchange account with the same mail
+    // read another way yet (#809).
+    if (old_protocol == MailProtocol::Exchange) != (a.mail_protocol == MailProtocol::Exchange) {
+        return Err(crate::error::CoreError::Other(
+            "an account can't switch between Exchange and other protocols yet".into(),
+        ));
+    }
     let jmap_identity_changed = (old_protocol == MailProtocol::Jmap
         || a.mail_protocol == MailProtocol::Jmap)
         && (old_protocol != a.mail_protocol
@@ -357,8 +404,9 @@ pub fn update_password(conn: &Connection, id: i64, a: &NewAccount) -> Result<()>
         "UPDATE accounts SET email = ?2, display_name = COALESCE(?3, display_name),
                 avatar_url = ?4, provider = ?5,
                 auth_kind = ?6, mail_protocol = ?7, username = ?8,
-                jmap_url = ?9, jmap_account_id = ?10, incoming_host = ?11, incoming_port = ?12,
-                smtp_host = ?13, smtp_port = ?14, sync_state = 'idle', sync_error = NULL
+                jmap_url = ?9, jmap_account_id = ?10, ews_url = ?11, incoming_host = ?12,
+                incoming_port = ?13, smtp_host = ?14, smtp_port = ?15, sync_state = 'idle',
+                sync_error = NULL
          WHERE id = ?1",
         params![
             id,
@@ -371,6 +419,7 @@ pub fn update_password(conn: &Connection, id: i64, a: &NewAccount) -> Result<()>
             a.username,
             a.jmap_url,
             a.jmap_account_id,
+            a.ews_url,
             a.incoming_host,
             a.incoming_port,
             a.smtp_host,
@@ -481,6 +530,8 @@ pub fn update_password(conn: &Connection, id: i64, a: &NewAccount) -> Result<()>
                 params![id],
             )?;
         }
+        // The old server's contacts stay on this device.
+        super::jmap_contacts::keep_contacts(conn, id)?;
     }
     Ok(())
 }
@@ -588,6 +639,7 @@ pub fn delete(conn: &Connection, id: i64) -> Result<()> {
     )?;
     // Its address books go with it, and their contacts stay on this device.
     super::carddav::note_kept_contacts(conn, id)?;
+    super::jmap_contacts::note_kept_contacts(conn, id)?;
     conn.execute("DELETE FROM accounts WHERE id = ?1", params![id])?;
     Ok(())
 }
@@ -717,6 +769,7 @@ mod tests {
             username: "me",
             jmap_url: "",
             jmap_account_id: None,
+            ews_url: "",
             incoming_host: "imap.test.dev",
             incoming_port: 993,
             smtp_host: "smtp.test.dev",
@@ -788,6 +841,7 @@ mod tests {
             username: "me",
             jmap_url: "",
             jmap_account_id: None,
+            ews_url: "",
             incoming_host: "imap.test.dev",
             incoming_port: 993,
             smtp_host: "smtp.test.dev",
@@ -867,6 +921,7 @@ mod tests {
             username: "me",
             jmap_url: "",
             jmap_account_id: None,
+            ews_url: "",
             incoming_host: "imap.test.dev",
             incoming_port: 993,
             smtp_host: "smtp.test.dev",
@@ -897,6 +952,7 @@ mod tests {
             username: "updated-user",
             jmap_url: "",
             jmap_account_id: None,
+            ews_url: "",
             incoming_host: "imap2.test.dev",
             incoming_port: 993,
             smtp_host: "smtp2.test.dev",
@@ -938,6 +994,7 @@ mod tests {
             username: "pending@test.dev",
             jmap_url: "",
             jmap_account_id: None,
+            ews_url: "",
             incoming_host: "imap.gmail.com",
             incoming_port: 993,
             smtp_host: "smtp.gmail.com",
@@ -972,6 +1029,7 @@ mod tests {
             username: email,
             jmap_url: "",
             jmap_account_id: None,
+            ews_url: "",
             incoming_host: "imap.gmail.com",
             incoming_port: 993,
             smtp_host: "smtp.gmail.com",
@@ -1217,6 +1275,7 @@ mod tests {
             username: "me@test.dev",
             jmap_url: "https://mail.test.dev",
             jmap_account_id: Some("account-a"),
+            ews_url: "",
             incoming_host: "",
             incoming_port: 993,
             smtp_host: "",
@@ -1373,6 +1432,7 @@ mod tests {
                 username: email,
                 jmap_url: "",
                 jmap_account_id: None,
+                ews_url: "",
                 incoming_host: "imap.test.dev",
                 incoming_port: 993,
                 smtp_host: "smtp.test.dev",
@@ -1425,6 +1485,7 @@ mod tests {
             username: "me",
             jmap_url: "",
             jmap_account_id: None,
+            ews_url: "",
             incoming_host: "pop.test.dev",
             incoming_port: 995,
             smtp_host: "smtp.test.dev",
@@ -1504,6 +1565,7 @@ mod tests {
             username: "me",
             jmap_url: "",
             jmap_account_id: None,
+            ews_url: "",
             incoming_host: "imap.test.dev",
             incoming_port: 993,
             smtp_host: "smtp.test.dev",
@@ -1543,7 +1605,8 @@ mod tests {
             )
             .unwrap()
         });
-        super::super::sync_failures::record_header(&conn, inbox, 4, None, "bad header").unwrap();
+        super::super::sync_failures::record_header(&conn, inbox, 4, None, "bad header", None)
+            .unwrap();
         let states = |conn: &Connection| {
             actions.map(|action| {
                 crate::db::repo::actions::get(conn, action)
@@ -1658,6 +1721,7 @@ mod tests {
             username: "me@test.dev",
             jmap_url: "https://mail.test.dev",
             jmap_account_id: Some("account-a"),
+            ews_url: "",
             incoming_host: "",
             incoming_port: 993,
             smtp_host: "",
@@ -1722,6 +1786,7 @@ mod tests {
                     username: email,
                     jmap_url: "",
                     jmap_account_id: None,
+                    ews_url: "",
                     incoming_host: "outlook.office365.com",
                     incoming_port: 993,
                     smtp_host: "smtp.office365.com",

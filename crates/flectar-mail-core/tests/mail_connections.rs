@@ -1,4 +1,7 @@
 //! Local protocol fixtures exercise actual TLS handshakes without external accounts.
+#[path = "support/core.rs"]
+mod test_core;
+
 use flectar_mail_core::accounts::credentials::DevelopmentFileCredentialStore;
 use flectar_mail_core::config::Paths;
 use flectar_mail_core::models::*;
@@ -1429,6 +1432,7 @@ fn smtp_config(port: u16, mode: ConnectionSecurity, certificate: &str) -> Accoun
         username: "bridge-user".into(),
         jmap_url: String::new(),
         jmap_account_id: None,
+        ews_url: String::new(),
         incoming_host: "127.0.0.1".into(),
         incoming_port: 993,
         smtp_host: "127.0.0.1".into(),
@@ -1540,6 +1544,7 @@ async fn smtp_sent_policy(provider: Provider, policy: SentCopyPolicy, expected_a
             password: "test-password".into(),
             mail_protocol: MailProtocol::Imap,
             jmap_url: String::new(),
+            ews_url: String::new(),
             incoming_host: "127.0.0.1".into(),
             incoming_port,
             smtp_host: "127.0.0.1".into(),
@@ -1822,6 +1827,7 @@ async fn smtp_failure_prevents_saving_account() {
             password: "\r\nbridge-password\r\n".into(),
             mail_protocol: MailProtocol::Imap,
             jmap_url: String::new(),
+            ews_url: String::new(),
             incoming_host: "127.0.0.1".into(),
             incoming_port,
             smtp_host: "127.0.0.1".into(),
@@ -1935,6 +1941,7 @@ async fn account_setup_tries_the_part_before_the_at_as_username() {
         password: "secret".into(),
         mail_protocol: MailProtocol::Imap,
         jmap_url: String::new(),
+        ews_url: String::new(),
         incoming_host: "127.0.0.1".into(),
         incoming_port,
         smtp_host: "127.0.0.1".into(),
@@ -2015,6 +2022,7 @@ async fn imap_mailbox_failure_prevents_saving_account() {
             password: "bridge-password".into(),
             mail_protocol: MailProtocol::Imap,
             jmap_url: String::new(),
+            ews_url: String::new(),
             incoming_host: "127.0.0.1".into(),
             incoming_port,
             smtp_host: "127.0.0.1".into(),
@@ -2031,9 +2039,9 @@ async fn imap_mailbox_failure_prevents_saving_account() {
 
 #[tokio::test]
 async fn backup_import_preserves_transport_settings_and_rejects_private_keys() {
-    use flectar_mail_core::{Core, config::Paths};
+    use flectar_mail_core::config::Paths;
     let temp = tempfile::tempdir().unwrap();
-    let core = Core::start_mail_ui(Paths::for_tests(temp.path()))
+    let core = test_core::start(Paths::for_tests(temp.path()))
         .await
         .unwrap();
     let mut config = PortableAccountConfig {
@@ -2045,6 +2053,7 @@ async fn backup_import_preserves_transport_settings_and_rejects_private_keys() {
         mail_protocol: MailProtocol::Imap,
         username: "bridge-user".into(),
         jmap_url: String::new(),
+        ews_url: String::new(),
         incoming_host: "127.0.0.1".into(),
         incoming_port: 1143,
         smtp_host: "127.0.0.1".into(),
@@ -2086,6 +2095,7 @@ async fn another_gmail_spelling_does_not_edit_a_password_account() {
         mail_protocol: MailProtocol::Imap,
         username: "johndoe@gmail.com".into(),
         jmap_url: String::new(),
+        ews_url: String::new(),
         incoming_host: "imap.gmail.com".into(),
         incoming_port: 993,
         smtp_host: "smtp.gmail.com".into(),
@@ -2105,6 +2115,7 @@ async fn another_gmail_spelling_does_not_edit_a_password_account() {
             password: "app-password".into(),
             mail_protocol: MailProtocol::Imap,
             jmap_url: String::new(),
+            ews_url: String::new(),
             incoming_host: "imap.gmail.com".into(),
             incoming_port: 993,
             smtp_host: "smtp.gmail.com".into(),

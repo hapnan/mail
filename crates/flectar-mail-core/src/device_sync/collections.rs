@@ -87,7 +87,8 @@ fn account_entry(config: &crate::models::AccountConfig, body: Value) -> Entry {
 /// reads, and how mail and contacts behave. Window, notification, sound,
 /// battery and storage choices stay per device, as do AI and OAuth app
 /// settings, which go with secrets kept on each device, accessibility and
-/// update choices, and spelling, whose dictionaries differ between devices.
+/// update choices, spelling, whose dictionaries differ between devices, and
+/// the look, as a system offers only its own.
 pub(crate) const SYNCED_PREFERENCES: &[&str] = &[
     "theme",
     "messageAppearance",
@@ -131,6 +132,9 @@ pub(crate) const SYNCED_PREFERENCES: &[&str] = &[
     "suggestLearnedContacts",
     "showAccountBadges",
     "syncSignIns",
+    // Each device uses only the keys set on its own operating system, as
+    // keyboards differ between them.
+    "keyboardShortcuts",
 ];
 
 /// Settings that become records besides the synced preferences: signatures,
@@ -1044,6 +1048,7 @@ fn apply_account(
             let settings_json = merged_account_settings(&current.settings, &config.settings);
             let reconnect = current.username != config.username
                 || current.jmap_url != config.jmap_url
+                || current.ews_url != config.ews_url
                 || current.incoming_host != config.incoming_host
                 || current.incoming_port != config.incoming_port
                 || current.smtp_host != config.smtp_host
@@ -1051,13 +1056,14 @@ fn apply_account(
                 || current.settings.connection != config.settings.connection;
             conn.execute(
                 "UPDATE accounts SET display_name = ?1, username = ?2, jmap_url = ?3,
-                        incoming_host = ?4, incoming_port = ?5, smtp_host = ?6, smtp_port = ?7,
-                        settings_json = ?8, name = ?9
-                 WHERE id = ?10",
+                        ews_url = ?4, incoming_host = ?5, incoming_port = ?6, smtp_host = ?7,
+                        smtp_port = ?8, settings_json = ?9, name = ?10
+                 WHERE id = ?11",
                 params![
                     config.display_name,
                     config.username.trim(),
                     config.jmap_url.trim(),
+                    config.ews_url.trim(),
                     config.incoming_host.trim(),
                     config.incoming_port,
                     config.smtp_host.trim(),
@@ -1103,6 +1109,7 @@ fn apply_account(
                     username: config.username.trim(),
                     jmap_url: config.jmap_url.trim(),
                     jmap_account_id: None,
+                    ews_url: config.ews_url.trim(),
                     incoming_host: config.incoming_host.trim(),
                     incoming_port: config.incoming_port,
                     smtp_host: config.smtp_host.trim(),
@@ -1730,6 +1737,7 @@ mod tests {
                 username: email,
                 jmap_url: "",
                 jmap_account_id: None,
+                ews_url: "",
                 incoming_host: "imap.example.com",
                 incoming_port: 993,
                 smtp_host: "smtp.example.com",
@@ -1991,6 +1999,50 @@ mod tests {
         let pref = BTreeMap::from([(id, after[&id].clone())]);
         let clock = Clock::new([1; 16], None);
         assert_eq!(super::super::store::track(&conn, &pref, &clock).unwrap(), 0);
+    }
+
+    /// A version that didn't know a preference left another device's value
+    /// alone, keeping no hash for it. Updated, the device takes that value
+    /// on instead of putting its own default over every device's (#1125).
+    #[test]
+    fn an_updated_device_takes_on_the_value_of_a_preference_new_to_it() {
+        use super::super::store::{load_mirror, track, untracked};
+        let conn = testutil::conn();
+        let id = [7u8; 16];
+        let mut names = Names::default();
+        names.insert(pref_name("removeLinkTracking"), id);
+        let theirs = entry(PREF, json!({"key": "removeLinkTracking", "value": false}));
+        mirror_row(&conn, &id, &theirs);
+        let mirror = load_mirror(&conn).unwrap();
+        let before = snapshot(&conn, &names, &mirror, ([1; 16], json!({}))).unwrap();
+        let pref = BTreeMap::from([(id, before[&id].clone())]);
+        assert_eq!(pref[&id].body["value"], true);
+
+        // Nothing goes up, and a check that doesn't pull finds nothing to do.
+        let clock = Clock::new([1; 16], None);
+        assert!(!untracked(&conn, &pref, &mirror).unwrap());
+        assert_eq!(track(&conn, &pref, &clock).unwrap(), 0);
+
+        // The next pull takes it on with the other records this device
+        // hasn't taken on yet.
+        let waiting = BTreeMap::from([(id, theirs)]);
+        let applied = apply(&conn, &BTreeMap::new(), &waiting, &before, &before).unwrap();
+        let after = snapshot(&conn, &names, &mirror, ([1; 16], json!({}))).unwrap();
+        settle(&conn, &applied.settled, &after).unwrap();
+        assert!(applied.settings_changed);
+        assert!(!repo::settings::get(&conn).unwrap().remove_link_tracking);
+        let pref = BTreeMap::from([(id, after[&id].clone())]);
+        assert!(!untracked(&conn, &pref, &mirror).unwrap());
+        assert_eq!(track(&conn, &pref, &clock).unwrap(), 0);
+
+        // From then on, a change here goes up as usual.
+        let mut settings = repo::settings::get(&conn).unwrap();
+        settings.remove_link_tracking = true;
+        repo::settings::set(&conn, &settings).unwrap();
+        let edited = snapshot(&conn, &names, &mirror, ([1; 16], json!({}))).unwrap();
+        let pref = BTreeMap::from([(id, edited[&id].clone())]);
+        assert!(untracked(&conn, &pref, &mirror).unwrap());
+        assert_eq!(track(&conn, &pref, &clock).unwrap(), 1);
     }
 
     #[test]
@@ -3225,6 +3277,51 @@ mod tests {
                 "{key} is not a settings field"
             );
         }
+    }
+
+    /// Keys changed on another device arrive with their operating system,
+    /// and every system's keys stay in the settings.
+    #[test]
+    fn keyboard_shortcuts_arrive_from_other_devices() {
+        let conn = testutil::conn();
+        let value = json!({"linux": {"archive": [["e"]]}, "windows": {"spam": []}});
+        let applied = apply_incoming(
+            &conn,
+            [7u8; 16],
+            Incoming {
+                previous: None,
+                next: Some(entry(
+                    PREF,
+                    json!({"key": "keyboardShortcuts", "value": value}),
+                )),
+            },
+        );
+        assert!(applied.settings_changed);
+        let shortcuts = repo::settings::get(&conn).unwrap().keyboard_shortcuts;
+        assert_eq!(shortcuts["linux"]["archive"], vec![vec!["e".to_owned()]]);
+        assert!(shortcuts["windows"]["spam"].is_empty());
+    }
+
+    /// Two devices that change keys at once, on different systems or for
+    /// different actions, keep both changes: the value merges by system and
+    /// then by action.
+    #[test]
+    fn keyboard_shortcuts_merge_by_system_and_action() {
+        let body = |value: Value| json!({"key": "keyboardShortcuts", "value": value});
+        let base = body(json!({"linux": {"archive": [["e"]]}}));
+        let local = body(json!({"linux": {"archive": [["e"]], "spam": []}}));
+        let remote = body(json!({
+            "linux": {"archive": [["e"]], "reply": [["Control", "Shift", "y"]]},
+            "macos": {"reply": [["Control", "y"]]},
+        }));
+        let merged = super::super::merge::merge(Some(&base), &local, &remote, true);
+        assert_eq!(
+            merged["value"],
+            json!({
+                "linux": {"archive": [["e"]], "reply": [["Control", "Shift", "y"]], "spam": []},
+                "macos": {"reply": [["Control", "y"]]},
+            })
+        );
     }
 
     /// Apply `incoming` as a run would, with nothing edited here meanwhile.
