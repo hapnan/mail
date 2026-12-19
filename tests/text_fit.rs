@@ -1152,7 +1152,7 @@ fn states() -> Vec<State> {
     ];
     // The first account's card on each tab of its mail settings. The tabs
     // are a row on a desktop and a column on a phone.
-    for tab in ["Signatures", "Composing", "OpenPGP", "Automatic replies"] {
+    for tab in ["Signatures", "Composing", "Security", "Automatic replies"] {
         states.push(state(&format!("settings account {tab}"), move |app| {
             app.set_settings_tab("Accounts".into());
             app.invoke_open_settings();
@@ -1166,6 +1166,17 @@ fn states() -> Vec<State> {
             press(app, tab);
         }));
     }
+    states.push(state("settings account Security S/MIME", move |app| {
+        app.set_settings_tab("Accounts".into());
+        app.invoke_open_settings();
+        app.set_settings_open_account(1);
+        let preferences = app.global::<AccountMailPreferences>();
+        preferences.set_account_id(1);
+        slint::platform::update_timers_and_animations();
+        press(app, "Security");
+        slint::platform::update_timers_and_animations();
+        press(app, "S/MIME");
+    }));
     // The tabs of the General page past the first, which "settings General"
     // shows.
     for (index, tab) in [(1, "Reading"), (2, "Composing"), (3, "System")] {

@@ -396,6 +396,7 @@ fn close(id: u64) {
     crate::ai_features::forget(key);
     crate::unsubscribe::forget(key);
     crate::message_source::forget(key);
+    crate::account_mail_preferences::forget_reader(key);
     // The window goes once the event that closed it is handled, as the
     // callback that asked may still be running.
     Timer::single_shot(Duration::ZERO, move || {

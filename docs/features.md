@@ -839,10 +839,15 @@ contacts** or **Refresh** at the end of the search field's menu.
 
 The **Signatures** tab of an account's card in Settings → Accounts provides
 named signatures, separate new-message and reply defaults, and a composer
-signature selector, and its **OpenPGP** tab sets up message protection. Desktop
-OpenPGP/MIME signing and encryption use installed GnuPG 2.x with pinentry for
-private-key passphrases. Required encryption blocks delivery when recipient keys
-are missing or invalid; protected drafts remain local until Send.
+signature selector, and its **Security** tab sets up message protection with
+**OpenPGP** and **S/MIME**. Desktop OpenPGP/MIME and S/MIME signing and
+encryption use installed GnuPG 2.x (`gpg` and `gpgsm`) with pinentry for
+private-key passphrases. S/MIME supports per-sender-identity defaults, personal
+certificate (`.p12` / `.pfx`) import, automatic collection of recipients'
+certificates from signed mail, and a unified security indicator across the
+composer, reading pane, and Settings. Required encryption blocks delivery when
+recipient keys or certificates are missing or invalid; protected drafts remain
+local until Send.
 
 Signatures are written in the composer, with the formatting, links and
 pictures a message can have. **Edit signature** and **New signature** open it
@@ -872,7 +877,7 @@ wide as they show. Nothing is loaded from the web when the signature is shown
 or sent, and CSS that would load something from the web, such as a background
 picture, is left out.
 
-S/MIME and mobile OpenPGP are not currently supported.
+Mobile OpenPGP and S/MIME are not currently supported.
 
 ## Automatic replies
 

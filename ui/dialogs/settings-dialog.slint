@@ -564,7 +564,7 @@ export component SettingsDialog inherits Rectangle {
     // A work Outlook account to add a shared mailbox to as soon as its card
     // shows, as the sidebar's Add shared mailbox asks.
     in-out property <int> add-shared-account: -1;
-    // The tab the open card shows: General, Signatures, Composing, OpenPGP
+    // The tab the open card shows: General, Signatures, Composing, Security
     // or Automatic replies. Cards are built again when the accounts change,
     // so it's kept here, and a card opens on General.
     private property <int> account-tab: 0;
@@ -1235,7 +1235,7 @@ export component SettingsDialog inherits Rectangle {
                 + " " + root.general-card-terms(12) + " " + root.general-card-terms(13) + " " + root.general-card-terms(14)
                 + " " + root.general-card-terms(15) + " " + root.general-card-terms(16)
             : section == "Accounts"
-            ? @tr("accounts profiles personal work colors providers gmail outlook imap pop3 jmap caldav carddav mail history server oauth security signatures")
+            ? @tr("accounts profiles personal work colors providers gmail outlook imap pop3 jmap caldav carddav mail history server oauth security openpgp smime certificate encryption signatures")
                 + " " + @tr("signature separator line dashes --")
             : section == "Sync"
             ? @tr("sync devices phone computer pair qr code recovery code encrypted backup setup server subscription billing trial plan price redeem passwords sign-ins")
@@ -3831,7 +3831,7 @@ export component SettingsDialog inherits Rectangle {
                                             width: min(self.preferred-width, parent.width - self.x - 16px);
                                             height: self.preferred-height;
                                             row-height: root.compact ? LayoutMetrics.touch-target : 36px;
-                                            labels: [@tr("General"), @tr("Signatures"), @tr("Composing"), @tr("OpenPGP"), @tr("Automatic replies")];
+                                            labels: [@tr("General"), @tr("Signatures"), @tr("Composing"), @tr("Security"), @tr("Automatic replies")];
                                             current: root.account-tab;
                                             chosen(index) => { root.account-tab = index; }
                                         }
@@ -3844,7 +3844,7 @@ export component SettingsDialog inherits Rectangle {
                                             section: !drop-target.mail-settings-shown ? ""
                                                 : root.account-tab == 1 ? "signatures"
                                                 : root.account-tab == 2 ? "composing"
-                                                : root.account-tab == 3 ? "openpgp" : "replies";
+                                                : root.account-tab == 3 ? "security" : "replies";
                                             compact: root.compact;
                                             loaded: drop-target.mail-settings-loaded;
                                             title-color: root.body-text;

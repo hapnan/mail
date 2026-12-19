@@ -122,6 +122,8 @@ pub(super) struct ComposeSession {
     /// The copies mail from each of the sending account's identities starts
     /// with, by the identity's address in lowercase (#252).
     copies: RefCell<HashMap<String, AutomaticCopies>>,
+    /// The sending account's OpenPGP / S/MIME policy, queried per sender.
+    security: RefCell<flectar_mail_core::mail_security::MailSecurity>,
     /// The copies this composer added to the message, which choosing another
     /// sender takes away.
     added_copies: RefCell<automatic_copies::Added>,
@@ -885,6 +887,7 @@ impl Composers {
             layout_pictures: RefCell::default(),
             preferences_generation: Cell::new(0),
             copies: RefCell::default(),
+            security: RefCell::default(),
             added_copies: RefCell::default(),
             sender_chosen: Cell::new(false),
             spelling: MessageSpelling::default(),
@@ -4620,6 +4623,7 @@ impl ComposeSession {
         *self.signature.borrow_mut() = None;
         self.signatures.borrow_mut().clear();
         self.copies.borrow_mut().clear();
+        *self.security.borrow_mut() = Default::default();
         *self.added_copies.borrow_mut() = automatic_copies::Added::default();
         self.sender_chosen.set(false);
         let Some(host) = self.host() else {
@@ -4763,6 +4767,15 @@ impl ComposeSession {
             &requested,
             config.settings.default_sender_email.as_deref(),
         );
+        *self.security.borrow_mut() = config.settings.security.clone();
+        let active_sender = identities
+            .get(sender_index)
+            .map(|identity| identity.email.as_str())
+            .unwrap_or(config.email.as_str());
+        preferences.set_composer_security(
+            account_mail_preferences::security_state(&config.settings.security, active_sender)
+                .into(),
+        );
         preferences.set_composer_preferences_ready(true);
         preferences.invoke_composer_sender(i32::try_from(sender_index).unwrap_or(0));
         let signatures = account_mail_preferences::choices(&settings, i64::from(account_id));
@@ -4771,9 +4784,6 @@ impl ComposeSession {
         preferences.set_composer_signature_names(ModelRc::new(VecModel::from(names)));
         *self.signatures.borrow_mut() = signatures.clone();
         self.signature_separator.set(config.settings.signature_separator);
-        preferences.set_composer_security(
-            account_mail_preferences::security_state(&config.settings.security).into(),
-        );
         // A draft, and a message edited as new, have whatever signature they
         // had.
         if matches!(ui.get_mode().as_str(), "draft" | "edit_as_new") {
@@ -4824,6 +4834,10 @@ impl ComposeSession {
         };
         preferences.set_composer_sender_index(index);
         preferences.set_composer_sender_email(identity.email.clone());
+        preferences.set_composer_security(
+            account_mail_preferences::security_state(&self.security.borrow(), &identity.email)
+                .into(),
+        );
         self.apply_copies(&identity.email);
     }
 
@@ -6286,5 +6300,103 @@ mod tests {
         // With nothing written above it, the whole text is improved.
         let text = "\n\nAlex";
         assert_eq!(own_text(text, Some(text)), 0..text.len());
+    }
+
+    #[test]
+    fn composer_security_indicator_updates_when_switching_sender_identities() {
+        use flectar_mail_core::mail_security::{MailSecurity, SmimeIdentitySecurity};
+        use flectar_mail_core::models::{
+            AccountSettings, ConnectionSecurity, MailConnectionSettings,
+        };
+
+        let Setup {
+            app,
+            composers,
+            _runtime,
+            _dir,
+        } = setup();
+        let session = composers.open_new(&app, "").unwrap();
+        let host = session.host().unwrap();
+        let preferences = host.preferences();
+
+        let mut security = MailSecurity {
+            sign_by_default: true,
+            signing_fingerprint: "0123456789ABCDEF0123456789ABCDEF01234567".into(),
+            ..Default::default()
+        };
+        security.smime.identities.insert(
+            "corp@example.test".into(),
+            SmimeIdentitySecurity {
+                certificate_fingerprint: "FEDCBA9876543210FEDCBA9876543210FEDCBA98".into(),
+                encryption_certificate_fingerprint: String::new(),
+                sign_by_default: true,
+                require_encryption: true,
+            },
+        );
+        let mut config = AccountConfig {
+            id: 1,
+            email: "me@example.test".into(),
+            display_name: None,
+            name: None,
+            avatar_url: None,
+            provider: Provider::Generic,
+            auth_kind: flectar_mail_core::models::AuthKind::Password,
+            mail_protocol: MailProtocol::Imap,
+            username: "me@example.test".into(),
+            jmap_url: String::new(),
+            jmap_account_id: None,
+            incoming_host: "imap.example.test".into(),
+            incoming_port: 993,
+            smtp_host: "smtp.example.test".into(),
+            smtp_port: 465,
+            settings: AccountSettings::new(MailConnectionSettings::new(
+                ConnectionSecurity::Tls,
+                ConnectionSecurity::Tls,
+            )),
+        };
+        config.settings.security = security;
+
+        let identities = vec![
+            SenderIdentity {
+                account_id: 1,
+                email: "me@example.test".into(),
+                display_name: Some("Personal".into()),
+                reply_to_email: None,
+                is_primary: true,
+                is_provider_default: true,
+                verification_status: "accepted".into(),
+                last_synced_at: 0,
+                source: flectar_mail_core::models::SenderIdentitySource::Provider,
+                delivery_status: flectar_mail_core::models::SenderDeliveryStatus::Confirmed,
+                delivery_error: None,
+                bcc: Vec::new(),
+            },
+            SenderIdentity {
+                account_id: 1,
+                email: "corp@example.test".into(),
+                display_name: Some("Corp".into()),
+                reply_to_email: None,
+                is_primary: false,
+                is_provider_default: false,
+                verification_status: "accepted".into(),
+                last_synced_at: 0,
+                source: flectar_mail_core::models::SenderIdentitySource::Manual,
+                delivery_status: flectar_mail_core::models::SenderDeliveryStatus::Unknown,
+                delivery_error: None,
+                bcc: Vec::new(),
+            },
+        ];
+
+        session.apply_preferences(1, Ok((Settings::default(), vec![config], identities)));
+        assert_eq!(preferences.get_composer_security().as_str(), "openpgp:signed");
+
+        session.choose_sender(1);
+        assert_eq!(
+            preferences.get_composer_security().as_str(),
+            "smime:encrypted-signed"
+        );
+
+        session.choose_sender(0);
+        assert_eq!(preferences.get_composer_security().as_str(), "openpgp:signed");
     }
 }

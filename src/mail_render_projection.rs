@@ -287,6 +287,7 @@ pub(super) fn apply_email(
         reader.set_destination("".into());
     }
     crate::attachment_controller::project(host, &email, same_message);
+    crate::account_mail_preferences::project_message_security(host, &email);
     ui.set_email_scroll_y(scroll);
 
     let fallback_html = preview_document(&email.preview);

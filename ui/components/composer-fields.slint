@@ -127,7 +127,8 @@ export component ComposerFromRow inherits Rectangle {
     // "No signature" first, then the account's signatures.
     in property <[string]> signature-names: [];
     in property <int> signature-index: 0;
-    // "encrypted-signed", "encrypted", "signed", or "" for neither.
+    // Protection for the active sender identity: "openpgp:*" or "smime:*"
+    // with "encrypted-signed", "encrypted", or "signed"; "" for neither.
     in property <string> security: "";
     in property <color> background-color;
     in property <color> frame-border-color;
@@ -351,19 +352,22 @@ export component ComposerFromRow inherits Rectangle {
         }
     }
 
-    // OpenPGP protection, shown only while the account signs or encrypts.
+    // OpenPGP or S/MIME protection, shown while the sender signs or encrypts.
     if root.security != "" : IconButton {
         x: parent.width - 12px - self.width;
         y: (parent.height - self.height) / 2;
         width: root.security-width;
         height: root.compact ? 44px : 32px;
         interactive: false;
-        icon: root.security == "signed"
+        icon: root.security == "signed" || root.security == "openpgp:signed" || root.security == "smime:signed"
             ? @image-url("../icons/lucide/outline/shield.svg")
             : @image-url("../icons/lucide/outline/lock.svg");
         icon-color: root.secondary-color;
-        tooltip-text: root.security == "encrypted-signed" ? @tr("OpenPGP: encrypted and digitally signed")
-            : root.security == "encrypted" ? @tr("OpenPGP: encrypted")
+        tooltip-text: root.security == "smime:encrypted-signed" ? @tr("S/MIME: encrypted and digitally signed")
+            : root.security == "smime:encrypted" ? @tr("S/MIME: encrypted")
+            : root.security == "smime:signed" ? @tr("S/MIME: digitally signed, not encrypted")
+            : root.security == "encrypted-signed" || root.security == "openpgp:encrypted-signed" ? @tr("OpenPGP: encrypted and digitally signed")
+            : root.security == "encrypted" || root.security == "openpgp:encrypted" ? @tr("OpenPGP: encrypted")
             : @tr("OpenPGP: digitally signed, not encrypted");
     }
 

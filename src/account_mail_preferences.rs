@@ -2,7 +2,10 @@
 use super::*;
 use flectar_mail_core::{
     Core,
-    mail_security::{MailSecurity, OpenedMessage},
+    mail_security::{
+        DetectedProtection, MailSecurity, MessageSecurityInspection, OpenedMessage,
+        SecurityProtocol, SignatureValidity, SmimeIdentitySecurity,
+    },
     models::{
         AccountConfig, AccountSettings, AutomaticCopies, MessageFormat, SenderIdentity,
         SenderIdentitySource, Settings, Signature, SignatureDefaults,
@@ -12,11 +15,316 @@ use flectar_mail_core::{
 use slint::SharedString;
 use std::{cell::Cell, future::Future};
 
+#[derive(Clone)]
+struct SecurityEnv {
+    state: Rc<RefCell<InboxState>>,
+    runtime: tokio::runtime::Handle,
+}
+
+#[derive(Clone, Default)]
+struct ReaderSecurity {
+    generation: u64,
+    message_id: Option<i64>,
+}
+
 thread_local! {
     /// The account's sender addresses as Settings last listed them, with its
     /// settings, which a search lists again from (#252).
     static IDENTITIES: RefCell<Option<(AccountSettings, Vec<SenderIdentity>)>> =
         const { RefCell::new(None) };
+    /// The loaded account's full mail security policy so OpenPGP and S/MIME
+    /// edits never overwrite each other or another sender identity.
+    static LOADED_SECURITY: RefCell<Option<(i64, MailSecurity)>> =
+        const { RefCell::new(None) };
+    /// Runtime handles for background signature inspection per reader window.
+    static SECURITY_ENV: RefCell<Option<SecurityEnv>> = const { RefCell::new(None) };
+    /// Tracks active security inspection per reader so stale results drop.
+    static READER_SECURITY: PerReader<ReaderSecurity> = const { PerReader::new() };
+}
+
+fn format_fingerprint_map(map: &std::collections::BTreeMap<String, String>) -> String {
+    map.iter()
+        .map(|(email, fpr)| format!("{email}={fpr}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn parse_fingerprint_map(
+    text: &str,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut map = std::collections::BTreeMap::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let Some((email, fpr)) = line.split_once('=') else {
+            return Err("Use one email=full-fingerprint per line.".into());
+        };
+        if map
+            .insert(email.trim().to_lowercase(), fpr.trim().to_owned())
+            .is_some()
+        {
+            return Err("Remove duplicate recipient addresses.".into());
+        }
+    }
+    Ok(map)
+}
+
+fn clear_security_bar(ui: &AccountMailPreferences<'_>) {
+    ui.set_message_security_state("".into());
+    ui.set_message_security_protocol("".into());
+    ui.set_message_security_summary("".into());
+    ui.set_message_security_detail("".into());
+    ui.set_message_security_encrypted(false);
+}
+
+fn apply_inspection(ui: &AccountMailPreferences<'_>, inspection: &MessageSecurityInspection) {
+    ui.set_message_security_state(inspection.state().into());
+    ui.set_message_security_protocol(inspection.protocol.as_str().into());
+    ui.set_message_security_summary(inspection.summary.clone().into());
+    ui.set_message_security_detail(inspection.detail.clone().into());
+    ui.set_message_security_encrypted(inspection.encrypted && inspection.signer.is_none());
+}
+
+fn apply_opened_to_bar(ui: &AccountMailPreferences<'_>, message: &OpenedMessage) {
+    let (state, summary) = match &message.signer {
+        Some(signer) => {
+            let label = message.protocol.label();
+            let summary = match signer.validity {
+                SignatureValidity::Valid => {
+                    format!("{label}: Signed by {} (valid)", signer.display)
+                }
+                SignatureValidity::AddressMismatch => {
+                    format!("{label}: Signed by {} (address mismatch)", signer.display)
+                }
+                SignatureValidity::Untrusted => {
+                    format!("{label}: Signed by {} (untrusted)", signer.display)
+                }
+                SignatureValidity::Expired => {
+                    format!("{label}: Signed by {} (expired)", signer.display)
+                }
+                SignatureValidity::Revoked => {
+                    format!("{label}: Signed by {} (revoked)", signer.display)
+                }
+                SignatureValidity::WeakHash => {
+                    format!("{label}: Signed by {} (weak hash)", signer.display)
+                }
+                SignatureValidity::Unchecked => {
+                    format!("{label}: Signed by {} (unverified)", signer.display)
+                }
+            };
+            (signer.validity.state_str(), summary)
+        }
+        None if message.encrypted => (
+            "untrusted",
+            format!("{} decrypted (unsigned)", message.protocol.label()),
+        ),
+        None => ("untrusted", format!("{}: Unverified", message.protocol.label())),
+    };
+    ui.set_message_security_state(state.into());
+    ui.set_message_security_protocol(message.protocol.as_str().into());
+    ui.set_message_security_summary(summary.into());
+    ui.set_message_security_detail(message.status.clone().into());
+    ui.set_message_security_encrypted(false);
+}
+
+fn clear_smime_fields(ui: &AccountMailPreferences<'_>) {
+    ui.set_smime_identity_index(0);
+    ui.set_smime_identity_email("".into());
+    ui.set_smime_certificate("".into());
+    ui.set_smime_encryption_certificate("".into());
+    ui.set_smime_sign(false);
+    ui.set_smime_encrypt(false);
+    ui.set_smime_recipient_certs("".into());
+    ui.set_smime_inventory("".into());
+}
+
+fn load_smime_identity_fields(
+    ui: &AccountMailPreferences<'_>,
+    policy: &MailSecurity,
+    email: &str,
+) {
+    let entry = policy.smime.identity(email).cloned().unwrap_or_default();
+    ui.set_smime_identity_email(email.into());
+    ui.set_smime_certificate(entry.certificate_fingerprint.into());
+    ui.set_smime_encryption_certificate(entry.encryption_certificate_fingerprint.into());
+    ui.set_smime_sign(entry.sign_by_default);
+    ui.set_smime_encrypt(entry.require_encryption);
+}
+
+fn stash_smime_identity_fields(ui: &AccountMailPreferences<'_>, policy: &mut MailSecurity) {
+    let email = ui.get_smime_identity_email().trim().to_lowercase();
+    if email.is_empty() {
+        return;
+    }
+    let entry = SmimeIdentitySecurity {
+        certificate_fingerprint: ui.get_smime_certificate().trim().to_owned(),
+        encryption_certificate_fingerprint: ui
+            .get_smime_encryption_certificate()
+            .trim()
+            .to_owned(),
+        sign_by_default: ui.get_smime_sign(),
+        require_encryption: ui.get_smime_encrypt(),
+    };
+    if entry.is_empty() {
+        policy.smime.identities.remove(&email);
+    } else {
+        policy.smime.identities.insert(email, entry);
+    }
+}
+
+fn current_loaded_policy(account_id: i64) -> MailSecurity {
+    LOADED_SECURITY.with_borrow(|loaded| match loaded {
+        Some((id, policy)) if *id == account_id => policy.clone(),
+        _ => MailSecurity::default(),
+    })
+}
+
+fn set_loaded_policy(account_id: i64, policy: MailSecurity) {
+    LOADED_SECURITY.set(Some((account_id, policy)));
+}
+
+/// Inspect the open message's OpenPGP / S/MIME protection without decrypting
+/// it or triggering a pinentry prompt.
+pub(super) fn project_message_security(host: &ReaderRef, email: &crate::mail::MailMessage) {
+    let key = host.key();
+    let ui = host.preferences();
+    let is_draft = email.folder == "Drafts" || email.send_at.is_some() || email.label == "DRAFT";
+    if is_draft || email.body_pending {
+        READER_SECURITY.with(|map| {
+            let next = map.get(key).unwrap_or_default().generation.wrapping_add(1);
+            map.set(
+                key,
+                ReaderSecurity {
+                    generation: next,
+                    message_id: None,
+                },
+            );
+        });
+        clear_security_bar(&ui);
+        return;
+    }
+    let message_id = i64::from(email.id);
+    let generation = READER_SECURITY.with(|map| {
+        let next = map.get(key).unwrap_or_default().generation.wrapping_add(1);
+        map.set(
+            key,
+            ReaderSecurity {
+                generation: next,
+                message_id: Some(message_id),
+            },
+        );
+        next
+    });
+
+    let detected = flectar_mail_core::mail_security::detect_protection(
+        &email.attachments,
+        email.text.as_deref(),
+        email.html.as_deref(),
+    );
+    match detected {
+        DetectedProtection::None => {
+            clear_security_bar(&ui);
+        }
+        DetectedProtection::OpenPgpEncrypted => {
+            ui.set_message_security_state("encrypted".into());
+            ui.set_message_security_protocol("openpgp".into());
+            ui.set_message_security_summary("Encrypted with OpenPGP".into());
+            ui.set_message_security_detail(
+                "Decrypt to view the message content and verify any inner signature.".into(),
+            );
+            ui.set_message_security_encrypted(true);
+        }
+        DetectedProtection::SmimeEncrypted => {
+            ui.set_message_security_state("encrypted".into());
+            ui.set_message_security_protocol("smime".into());
+            ui.set_message_security_summary("Encrypted with S/MIME".into());
+            ui.set_message_security_detail(
+                "Decrypt to view the message content and verify any inner signature.".into(),
+            );
+            ui.set_message_security_encrypted(true);
+            // Peek locally in case an opaque-signed smime.p7m lacks smime-type.
+            if !cfg!(mobile) {
+                spawn_security_inspection(host, message_id, generation);
+            }
+        }
+        DetectedProtection::OpenPgpSigned | DetectedProtection::SmimeSigned => {
+            let protocol = if detected == DetectedProtection::SmimeSigned {
+                SecurityProtocol::Smime
+            } else {
+                SecurityProtocol::OpenPgp
+            };
+            if cfg!(mobile) {
+                ui.set_message_security_state("untrusted".into());
+                ui.set_message_security_protocol(protocol.as_str().into());
+                ui.set_message_security_summary(
+                    format!("{}: Signature not checked on mobile", protocol.label()).into(),
+                );
+                ui.set_message_security_detail(
+                    "Desktop GnuPG is required to verify signatures.".into(),
+                );
+                ui.set_message_security_encrypted(false);
+                return;
+            }
+            ui.set_message_security_state("checking".into());
+            ui.set_message_security_protocol(protocol.as_str().into());
+            ui.set_message_security_summary(
+                format!("{}: Checking signature…", protocol.label()).into(),
+            );
+            ui.set_message_security_detail("".into());
+            ui.set_message_security_encrypted(false);
+            spawn_security_inspection(host, message_id, generation);
+        }
+    }
+}
+
+fn spawn_security_inspection(host: &ReaderRef, message_id: i64, expected_gen: u64) {
+    let Some(env) = SECURITY_ENV.with_borrow(Clone::clone) else {
+        return;
+    };
+    let Some(core) = core(&env.state) else {
+        return;
+    };
+    let weak = host.host();
+    let key = host.key();
+    let task = env
+        .runtime
+        .spawn(async move { core.inspect_message_security(message_id).await });
+    let abort = task.abort_handle();
+    if slint::spawn_local(async move {
+        let result = task.await.ok();
+        let Some(reader) = weak.upgrade() else {
+            return;
+        };
+        let still_current = READER_SECURITY.with(|map| {
+            map.get(key).is_some_and(|state| {
+                state.generation == expected_gen && state.message_id == Some(message_id)
+            })
+        });
+        if !still_current {
+            return;
+        }
+        let ui = reader.preferences();
+        match result {
+            Some(Ok(Some(inspection))) => apply_inspection(&ui, &inspection),
+            Some(Ok(None)) => clear_security_bar(&ui),
+            Some(Err(err)) => {
+                ui.set_message_security_state("untrusted".into());
+                ui.set_message_security_summary("Signature could not be checked".into());
+                ui.set_message_security_detail(err.to_string().into());
+                ui.set_message_security_encrypted(false);
+            }
+            None => {}
+        }
+    })
+    .is_err()
+    {
+        abort.abort();
+    }
+}
+
+#[cfg(desktop)]
+pub(super) fn forget_reader(key: ReaderKey) {
+    READER_SECURITY.with(|map| {
+        map.remove(key);
+    });
 }
 
 /// Async work is owned by a profile/account generation. A removed account or
@@ -392,6 +700,10 @@ pub(super) fn register(
     state: &Rc<RefCell<InboxState>>,
     runtime: &tokio::runtime::Handle,
 ) {
+    SECURITY_ENV.set(Some(SecurityEnv {
+        state: Rc::clone(state),
+        runtime: runtime.clone(),
+    }));
     let ui = app.global::<AccountMailPreferences>();
     ui.set_desktop_supported(!cfg!(mobile));
     let tasks = UiWork {
@@ -450,6 +762,9 @@ pub(super) fn register(
         ui.set_fingerprint("".into());
         ui.set_recipient_keys("".into());
         ui.set_key_inventory("".into());
+        clear_smime_fields(&ui);
+        clear_security_bar(&ui);
+        LOADED_SECURITY.set(None);
         ui.set_status("".into());
         ui.invoke_close_reader();
         ui.invoke_composer_reset();
@@ -500,17 +815,25 @@ pub(super) fn register(
                                 config,
                             );
                             let p = &config.settings.security;
+                            set_loaded_policy(config.id, p.clone());
                             ui.set_fingerprint(p.signing_fingerprint.clone().into());
                             ui.set_sign(p.sign_by_default);
                             ui.set_encrypt(p.require_encryption);
-                            ui.set_recipient_keys(
-                                p.recipient_keys
-                                    .iter()
-                                    .map(|(e, k)| format!("{e}={k}"))
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
-                                    .into(),
+                            ui.set_recipient_keys(format_fingerprint_map(&p.recipient_keys).into());
+                            let initial_index = usize::try_from(ui.get_default_sender_index())
+                                .ok()
+                                .unwrap_or(0);
+                            let initial_email = ui
+                                .get_sender_identities()
+                                .row_data(initial_index)
+                                .map(|choice| choice.email.to_string())
+                                .unwrap_or_else(|| config.email.clone());
+                            ui.set_smime_identity_index(i32::try_from(initial_index).unwrap_or(0));
+                            load_smime_identity_fields(&ui, p, &initial_email);
+                            ui.set_smime_recipient_certs(
+                                format_fingerprint_map(&p.smime.recipient_certificates).into(),
                             );
+                            ui.set_smime_inventory("".into());
                         }
                     }
                     Err(e) => ui.set_status(e.into()),
@@ -1037,31 +1360,19 @@ pub(super) fn register(
         if ui.get_busy() {
             return;
         }
-        let mut policy = MailSecurity {
-            signing_fingerprint: ui.get_fingerprint().to_string(),
-            sign_by_default: ui.get_sign(),
-            require_encryption: ui.get_encrypt(),
-            ..Default::default()
-        };
-        for line in ui
-            .get_recipient_keys()
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-        {
-            let Some((email, key)) = line.split_once('=') else {
-                ui.set_status("Use one email=full-fingerprint per line.".into());
-                return;
-            };
-            if policy
-                .recipient_keys
-                .insert(email.trim().to_lowercase(), key.trim().to_owned())
-                .is_some()
-            {
-                ui.set_status("Remove duplicate recipient addresses.".into());
+        let id = i64::from(ui.get_account_id());
+        let mut policy = current_loaded_policy(id);
+        policy.signing_fingerprint = ui.get_fingerprint().to_string();
+        policy.sign_by_default = ui.get_sign();
+        policy.require_encryption = ui.get_encrypt();
+        policy.recipient_keys = match parse_fingerprint_map(&ui.get_recipient_keys()) {
+            Ok(keys) => keys,
+            Err(message) => {
+                ui.set_status(message.into());
                 return;
             }
-        }
-        let id = i64::from(ui.get_account_id());
+        };
+        let saved_policy = policy.clone();
         work.spawn(
             &app,
             true,
@@ -1070,7 +1381,75 @@ pub(super) fn register(
                     .await
                     .map_err(|e| e.to_string())
             },
-            |app, result| status(&app, result, "OpenPGP settings saved."),
+            move |app, result| {
+                if result.is_ok() {
+                    set_loaded_policy(id, saved_policy);
+                }
+                status(&app, result, "OpenPGP settings saved.");
+            },
+        );
+    });
+    let weak = app.as_weak();
+    ui.on_smime_select_identity(move |index| {
+        let Some(app) = weak.upgrade() else { return };
+        let ui = app.global::<AccountMailPreferences>();
+        let id = i64::from(ui.get_account_id());
+        if id <= 0 {
+            return;
+        }
+        let Some(choice) = usize::try_from(index)
+            .ok()
+            .and_then(|i| ui.get_sender_identities().row_data(i))
+        else {
+            return;
+        };
+        let mut policy = current_loaded_policy(id);
+        stash_smime_identity_fields(&ui, &mut policy);
+        set_loaded_policy(id, policy.clone());
+        ui.set_smime_identity_index(index);
+        load_smime_identity_fields(&ui, &policy, &choice.email);
+    });
+    let weak = app.as_weak();
+    let state_smime = state.clone();
+    let work = tasks.clone();
+    ui.on_save_smime(move || {
+        let Some(app) = weak.upgrade() else { return };
+        let Some(core) = core(&state_smime) else {
+            return;
+        };
+        let ui = app.global::<AccountMailPreferences>();
+        if ui.get_busy() {
+            return;
+        }
+        let id = i64::from(ui.get_account_id());
+        if id <= 0 {
+            return;
+        }
+        let mut policy = current_loaded_policy(id);
+        stash_smime_identity_fields(&ui, &mut policy);
+        policy.smime.recipient_certificates =
+            match parse_fingerprint_map(&ui.get_smime_recipient_certs()) {
+                Ok(certs) => certs,
+                Err(message) => {
+                    ui.set_status(message.into());
+                    return;
+                }
+            };
+        let saved_policy = policy.clone();
+        work.spawn(
+            &app,
+            true,
+            async move {
+                core.set_mail_security(id, policy)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            move |app, result| {
+                if result.is_ok() {
+                    set_loaded_policy(id, saved_policy);
+                }
+                status(&app, result, "S/MIME settings saved.");
+            },
         );
     });
     register_keys_and_reader(app, state, &tasks);
@@ -1081,6 +1460,14 @@ fn show_message(
     message: OpenedMessage,
     memory: &Arc<std::sync::Mutex<Vec<u8>>>,
 ) {
+    apply_opened_to_bar(ui, &message);
+    ui.set_reader_title(
+        match message.protocol {
+            SecurityProtocol::Smime => "S/MIME message",
+            SecurityProtocol::OpenPgp => "OpenPGP message",
+        }
+        .into(),
+    );
     *memory.lock().unwrap() = message.mime;
     ui.set_reader_text(message.text.into());
     ui.set_reader_status(message.status.into());
@@ -1120,12 +1507,114 @@ fn register_keys_and_reader(app: &AppWindow, state: &Rc<RefCell<InboxState>>, ta
     });
     let weak = app.as_weak();
     let work = tasks.clone();
+    let opened = memory.clone();
+    let generation = reader_generation.clone();
+    ui.on_smime_action(move |action| {
+        let Some(app) = weak.upgrade() else { return };
+        let ui = app.global::<AccountMailPreferences>();
+        if ui.get_busy() || ui.get_account_id() < 0 {
+            return;
+        }
+        let cert_fpr = ui.get_smime_certificate().to_string();
+        let opened = opened.clone();
+        let generation = generation.clone();
+        let expected = generation.get();
+        work.spawn(
+            &app,
+            true,
+            async move { smime_action(action.as_str(), &cert_fpr).await },
+            move |app, result| {
+                let ui = app.global::<AccountMailPreferences>();
+                match result {
+                    Ok(SmimeActionResult::ImportedP12(certs)) => {
+                        let account_id = i64::from(ui.get_account_id());
+                        if let Some(secret) = certs.iter().find(|c| c.has_secret) {
+                            let matched = secret.info.as_ref().and_then(|info| {
+                                ui.get_sender_identities()
+                                    .iter()
+                                    .enumerate()
+                                    .find(|(_, choice)| info.claims_email(&choice.email))
+                            });
+                            if let Some((idx, choice)) = matched {
+                                let mut policy = current_loaded_policy(account_id);
+                                stash_smime_identity_fields(&ui, &mut policy);
+                                set_loaded_policy(account_id, policy.clone());
+                                ui.set_smime_identity_index(i32::try_from(idx).unwrap_or(0));
+                                load_smime_identity_fields(&ui, &policy, &choice.email);
+                            }
+                            let enc_only = secret
+                                .info
+                                .as_ref()
+                                .is_some_and(|info| !info.can_sign && info.can_encrypt);
+                            if enc_only {
+                                ui.set_smime_encryption_certificate(
+                                    secret.fingerprint.clone().into(),
+                                );
+                            } else {
+                                ui.set_smime_certificate(secret.fingerprint.clone().into());
+                            }
+                            ui.set_status(
+                                "Personal certificate imported. Save S/MIME settings to apply it."
+                                    .into(),
+                            );
+                        } else {
+                            ui.set_status(
+                                "Certificate imported, but no private key was included.".into(),
+                            );
+                        }
+                    }
+                    Ok(SmimeActionResult::ImportedPublic(certs)) => {
+                        let mut existing = parse_fingerprint_map(&ui.get_smime_recipient_certs())
+                            .unwrap_or_default();
+                        let mut added = 0usize;
+                        for cert in certs {
+                            if let Some(info) = cert.info
+                                && info.can_encrypt
+                            {
+                                for email in info.emails {
+                                    let key = email.to_lowercase();
+                                    if !existing.contains_key(&key) && existing.len() < 500 {
+                                        existing.insert(key, cert.fingerprint.clone());
+                                        added += 1;
+                                    }
+                                }
+                            }
+                        }
+                        if added > 0 {
+                            ui.set_smime_recipient_certs(format_fingerprint_map(&existing).into());
+                            ui.set_status(
+                                format!(
+                                    "Certificate imported. Added {added} recipient certificate mapping(s); save S/MIME settings to keep them."
+                                )
+                                .into(),
+                            );
+                        } else {
+                            ui.set_status("Certificate imported into gpgsm.".into());
+                        }
+                    }
+                    Ok(SmimeActionResult::Inventory(text)) => {
+                        ui.set_smime_inventory(text.into());
+                        ui.set_status("Certificates loaded from gpgsm.".into());
+                    }
+                    Ok(SmimeActionResult::Message(message)) if generation.get() == expected => {
+                        show_message(&ui, message, &opened)
+                    }
+                    Ok(SmimeActionResult::Message(_)) => {}
+                    Ok(SmimeActionResult::Done(text)) => ui.set_status(text.into()),
+                    Err(e) => ui.set_status(e.into()),
+                }
+            },
+        );
+    });
+    let weak = app.as_weak();
+    let work = tasks.clone();
     let state = state.clone();
     let opened = memory.clone();
     let generation = reader_generation.clone();
     ui.on_read_message(move || {
         let Some(app) = weak.upgrade() else { return };
         let Some(core) = core(&state) else { return };
+        let open_message_id = app.global::<EmailReader>().get_message_id();
         let Some((selected_id, target)) = ({
             let state = state.borrow();
             state
@@ -1139,8 +1628,9 @@ fn register_keys_and_reader(app: &AppWindow, state: &Rc<RefCell<InboxState>>, ta
         if ui.get_busy() {
             return;
         }
+        ui.set_reader_title("Protected message".into());
         ui.set_reader_text("".into());
-        ui.set_reader_status("Opening OpenPGP message…".into());
+        ui.set_reader_status("Opening protected message…".into());
         ui.set_reader_open(true);
         *opened.lock().unwrap() = Vec::new();
         let opened = opened.clone();
@@ -1151,18 +1641,20 @@ fn register_keys_and_reader(app: &AppWindow, state: &Rc<RefCell<InboxState>>, ta
             &app,
             true,
             async move {
-                // A conversation opens its newest message; a single message's
-                // row, that message.
-                let message_id = match target {
-                    crate::mail::MailTarget::Message { id, .. } => id,
-                    crate::mail::MailTarget::Thread(thread_id) => {
-                        core.get_latest_thread_body(thread_id)
-                            .await
-                            .map_err(|e| e.to_string())?
-                            .id
+                let message_id = if open_message_id > 0 {
+                    i64::from(open_message_id)
+                } else {
+                    match target {
+                        crate::mail::MailTarget::Message { id, .. } => id,
+                        crate::mail::MailTarget::Thread(thread_id) => {
+                            core.get_latest_thread_body(thread_id)
+                                .await
+                                .map_err(|e| e.to_string())?
+                                .id
+                        }
                     }
                 };
-                core.open_openpgp_message(message_id)
+                core.open_protected_message(message_id)
                     .await
                     .map_err(|e| e.to_string())
             },
@@ -1190,6 +1682,7 @@ fn register_keys_and_reader(app: &AppWindow, state: &Rc<RefCell<InboxState>>, ta
         if let Some(app) = weak.upgrade() {
             let ui = app.global::<AccountMailPreferences>();
             ui.set_reader_open(false);
+            ui.set_reader_title("".into());
             ui.set_reader_text("".into());
             ui.set_reader_status("".into());
         }
@@ -1299,10 +1792,16 @@ async fn key_action(action: &str, fingerprint: &str, email: &str) -> Result<KeyR
                     "Key imported. Verify its fingerprint before trusting it.".into(),
                 ))
             } else {
-                gpg.open_message(&data, None)
-                    .await
-                    .map(KeyResult::Message)
-                    .map_err(|e| e.to_string())
+                flectar_mail_core::mail_security::open_any_message(
+                    &gpg,
+                    &flectar_mail_core::mail_security::Gpgsm::default(),
+                    &data,
+                    None,
+                    None,
+                )
+                .await
+                .map(KeyResult::Message)
+                .map_err(|e| e.to_string())
             }
         }
         "export" => {
@@ -1328,7 +1827,151 @@ async fn key_action(action: &str, fingerprint: &str, email: &str) -> Result<KeyR
 async fn key_action(_: &str, _: &str, _: &str) -> Result<KeyResult, String> {
     Err("OpenPGP requires desktop GnuPG.".into())
 }
-/// The OpenPGP message a conversation's window shows over its reader (#254),
+#[cfg_attr(mobile, allow(dead_code))]
+enum SmimeActionResult {
+    ImportedP12(Vec<flectar_mail_core::mail_security::ImportedCertificate>),
+    ImportedPublic(Vec<flectar_mail_core::mail_security::ImportedCertificate>),
+    Inventory(String),
+    Message(OpenedMessage),
+    Done(String),
+}
+#[cfg(desktop)]
+async fn smime_action(action: &str, fingerprint: &str) -> Result<SmimeActionResult, String> {
+    let gpgsm = flectar_mail_core::mail_security::Gpgsm::default();
+    match action {
+        "import-p12" | "import-cert" | "open" => {
+            let dialog = rfd::AsyncFileDialog::new();
+            let dialog = match action {
+                "import-p12" => dialog
+                    .set_title("Import personal S/MIME certificate")
+                    .add_filter("PKCS#12 certificates", &["p12", "pfx"]),
+                "import-cert" => dialog
+                    .set_title("Import S/MIME certificate")
+                    .add_filter("Certificates", &["cer", "crt", "pem", "der", "p7c"]),
+                _ => dialog.set_title("Open protected message"),
+            };
+            let Some(file) = dialog.pick_file().await else {
+                return Ok(SmimeActionResult::Done("Cancelled.".into()));
+            };
+            let limit = if action == "open" {
+                100 * 1024 * 1024
+            } else {
+                2 * 1024 * 1024
+            };
+            let input = tokio::fs::File::open(file.path())
+                .await
+                .map_err(|e| e.to_string())?;
+            use tokio::io::AsyncReadExt;
+            let mut data = Vec::new();
+            input
+                .take(limit + 1)
+                .read_to_end(&mut data)
+                .await
+                .map_err(|e| e.to_string())?;
+            if data.len() as u64 > limit {
+                return Err("File exceeds the size limit.".into());
+            }
+            match action {
+                "import-p12" => gpgsm
+                    .import_certificate(&data, true)
+                    .await
+                    .map(SmimeActionResult::ImportedP12)
+                    .map_err(|e| e.to_string()),
+                "import-cert" => gpgsm
+                    .import_certificate(&data, false)
+                    .await
+                    .map(SmimeActionResult::ImportedPublic)
+                    .map_err(|e| e.to_string()),
+                _ => flectar_mail_core::mail_security::open_any_message(
+                    &flectar_mail_core::mail_security::Gpg::default(),
+                    &gpgsm,
+                    &data,
+                    None,
+                    None,
+                )
+                .await
+                .map(SmimeActionResult::Message)
+                .map_err(|e| e.to_string()),
+            }
+        }
+        "export" => {
+            let data = gpgsm
+                .export_public_certificate(fingerprint)
+                .await
+                .map_err(|e| e.to_string())?;
+            if let Some(file) = rfd::AsyncFileDialog::new()
+                .set_file_name("certificate.pem")
+                .save_file()
+                .await
+            {
+                file.write(&data).await.map_err(|e| e.to_string())?;
+                Ok(SmimeActionResult::Done("Public certificate exported.".into()))
+            } else {
+                Ok(SmimeActionResult::Done("Cancelled.".into()))
+            }
+        }
+        "list" => {
+            let secret = gpgsm
+                .list_certificates(true, false)
+                .await
+                .map_err(|e| e.to_string())?;
+            let public = gpgsm
+                .list_certificates(false, false)
+                .await
+                .map_err(|e| e.to_string())?;
+            let format_list = |heading: &str,
+                               certs: &[flectar_mail_core::mail_security::CertificateInfo]| {
+                let mut lines = vec![heading.to_owned()];
+                if certs.is_empty() {
+                    lines.push("  (none)".to_owned());
+                } else {
+                    for cert in certs {
+                        let status = if cert.revoked {
+                            "revoked"
+                        } else if cert.expired {
+                            "expired"
+                        } else {
+                            "ok"
+                        };
+                        let mut caps = Vec::new();
+                        if cert.can_sign {
+                            caps.push("sign");
+                        }
+                        if cert.can_encrypt {
+                            caps.push("encrypt");
+                        }
+                        let caps = if caps.is_empty() {
+                            "none".to_owned()
+                        } else {
+                            caps.join("/")
+                        };
+                        let issuer = cert
+                            .issuer_name
+                            .as_deref()
+                            .unwrap_or("unknown issuer");
+                        lines.push(format!(
+                            "  {} [{status}; {caps}]\n    {}\n    Issuer: {issuer}",
+                            cert.display_name(),
+                            cert.fingerprint
+                        ));
+                    }
+                }
+                lines.join("\n")
+            };
+            Ok(SmimeActionResult::Inventory(format!(
+                "{}\n\n{}",
+                format_list("Personal certificates:", &secret),
+                format_list("Public certificates:", &public),
+            )))
+        }
+        _ => Err("Unknown certificate action.".into()),
+    }
+}
+#[cfg(mobile)]
+async fn smime_action(_: &str, _: &str) -> Result<SmimeActionResult, String> {
+    Err("S/MIME requires desktop GnuPG (gpgsm).".into())
+}
+/// The protected message a conversation's window shows over its reader (#254),
 /// which the window decrypts and verifies on its own.
 #[cfg(desktop)]
 pub(super) fn attach_reader(
@@ -1346,6 +1989,7 @@ pub(super) fn attach_reader(
         ui.on_read_message(move || {
             let Some(reader) = host.upgrade() else { return };
             let Some(core) = core(&state) else { return };
+            let open_message_id = reader.email().get_message_id();
             let Some(row) = crate::reader_host::row(&state, reader.key()) else {
                 return;
             };
@@ -1353,25 +1997,28 @@ pub(super) fn attach_reader(
                 return;
             };
             let ui = reader.preferences();
+            ui.set_reader_title("Protected message".into());
             ui.set_reader_text("".into());
-            ui.set_reader_status("Opening OpenPGP message…".into());
+            ui.set_reader_status("Opening protected message…".into());
             ui.set_reader_open(true);
             *memory.lock().unwrap() = Vec::new();
             generation.set(generation.get().wrapping_add(1));
             let expected = generation.get();
             let task = runtime.spawn(async move {
-                // A conversation opens its newest message; a single
-                // message's row, that message.
-                let message_id = match target {
-                    crate::mail::MailTarget::Message { id, .. } => id,
-                    crate::mail::MailTarget::Thread(thread_id) => {
-                        core.get_latest_thread_body(thread_id)
-                            .await
-                            .map_err(|e| e.to_string())?
-                            .id
+                let message_id = if open_message_id > 0 {
+                    i64::from(open_message_id)
+                } else {
+                    match target {
+                        crate::mail::MailTarget::Message { id, .. } => id,
+                        crate::mail::MailTarget::Thread(thread_id) => {
+                            core.get_latest_thread_body(thread_id)
+                                .await
+                                .map_err(|e| e.to_string())?
+                                .id
+                        }
                     }
                 };
-                core.open_openpgp_message(message_id)
+                core.open_protected_message(message_id)
                     .await
                     .map_err(|e| e.to_string())
             });
@@ -1399,6 +2046,7 @@ pub(super) fn attach_reader(
             if let Some(reader) = host.upgrade() {
                 let ui = reader.preferences();
                 ui.set_reader_open(false);
+                ui.set_reader_title("".into());
                 ui.set_reader_text("".into());
                 ui.set_reader_status("".into());
             }
@@ -1498,15 +2146,21 @@ pub(super) fn sender_index(
         .unwrap_or(0)
 }
 
-/// How the account protects its messages end to end, for the composer to
-/// show and word in the interface's language: "encrypted-signed",
-/// "encrypted", "signed", or "" when it does neither.
-pub(super) fn security_state(policy: &MailSecurity) -> &'static str {
-    match (policy.require_encryption, policy.sign_by_default) {
-        (true, true) => "encrypted-signed",
-        (true, false) => "encrypted",
-        (false, true) => "signed",
-        (false, false) => "",
+/// How the active sender protects its messages end to end, for the composer
+/// to show and word in the interface's language: `"openpgp:*"` or `"smime:*"`
+/// with `"encrypted-signed"`, `"encrypted"`, or `"signed"`, or `""`.
+pub(super) fn security_state(policy: &MailSecurity, sender: &str) -> &'static str {
+    match policy.effective_for(sender) {
+        Some(effective) => match (effective.protocol, effective.encrypt, effective.sign) {
+            (SecurityProtocol::Smime, true, true) => "smime:encrypted-signed",
+            (SecurityProtocol::Smime, true, false) => "smime:encrypted",
+            (SecurityProtocol::Smime, false, true) => "smime:signed",
+            (SecurityProtocol::OpenPgp, true, true) => "openpgp:encrypted-signed",
+            (SecurityProtocol::OpenPgp, true, false) => "openpgp:encrypted",
+            (SecurityProtocol::OpenPgp, false, true) => "openpgp:signed",
+            (_, false, false) => "",
+        },
+        None => "",
     }
 }
 
@@ -1615,5 +2269,52 @@ mod tests {
         );
         assert!(remove_managed_signature("Reply\n\n-- \nEdited", Some(block)).is_err());
         assert!(remove_managed_signature(&format!("{block}{block}"), Some(block)).is_err());
+    }
+
+    #[test]
+    fn security_state_reports_protocol_precedence_per_sender() {
+        use flectar_mail_core::mail_security::SmimeIdentitySecurity;
+
+        let mut policy = MailSecurity::default();
+        assert_eq!(security_state(&policy, "alice@example.org"), "");
+
+        policy.sign_by_default = true;
+        policy.signing_fingerprint = "0123456789ABCDEF0123456789ABCDEF01234567".into();
+        assert_eq!(
+            security_state(&policy, "alice@example.org"),
+            "openpgp:signed"
+        );
+        policy.require_encryption = true;
+        assert_eq!(
+            security_state(&policy, "alice@example.org"),
+            "openpgp:encrypted-signed"
+        );
+
+        policy.smime.identities.insert(
+            "corp@example.org".into(),
+            SmimeIdentitySecurity {
+                certificate_fingerprint: "FEDCBA9876543210FEDCBA9876543210FEDCBA98".into(),
+                encryption_certificate_fingerprint: String::new(),
+                sign_by_default: true,
+                require_encryption: false,
+            },
+        );
+        assert_eq!(
+            security_state(&policy, "CORP@example.org"),
+            "smime:signed"
+        );
+        assert_eq!(
+            security_state(&policy, "alice@example.org"),
+            "openpgp:encrypted-signed"
+        );
+
+        policy.sign_by_default = false;
+        policy.require_encryption = false;
+        policy.smime.identities.get_mut("corp@example.org").unwrap().require_encryption = true;
+        assert_eq!(
+            security_state(&policy, "corp@example.org"),
+            "smime:encrypted-signed"
+        );
+        assert_eq!(security_state(&policy, "alice@example.org"), "");
     }
 }
