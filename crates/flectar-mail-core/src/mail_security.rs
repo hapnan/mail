@@ -1,5 +1,9 @@
-//! OpenPGP/MIME via the installed GnuPG 2.x engine. Private keys and passphrases
-//! stay with gpg-agent; account settings contain only public fingerprints.
+//! OpenPGP/MIME via GnuPG (`gpg`) and S/MIME via GnuPG (`gpgsm`). Private
+//! keys and passphrases stay with gpg-agent; account settings contain only
+//! public fingerprints and per-identity preferences.
+pub mod smime;
+pub use smime::*;
+
 use crate::{
     Core,
     db::{Db, repo},
@@ -21,13 +25,41 @@ pub struct MailSecurity {
     pub require_encryption: bool,
     /// Explicitly verified email -> full primary fingerprint bindings.
     pub recipient_keys: BTreeMap<String, String>,
+    /// Per-sender-identity S/MIME defaults and collected/pinned certificates.
+    pub smime: SmimeSecurity,
 }
 impl MailSecurity {
-    pub fn enabled(&self) -> bool {
+    pub fn openpgp_enabled(&self) -> bool {
         self.sign_by_default || self.require_encryption
     }
+    pub fn smime_for(&self, sender: &str) -> Option<&SmimeIdentitySecurity> {
+        self.smime.identity(sender)
+    }
+    pub fn effective_for(&self, sender: &str) -> Option<EffectiveSecurity> {
+        if let Some(smime) = self.smime.identity(sender).filter(|id| id.enabled()) {
+            return Some(EffectiveSecurity {
+                protocol: SecurityProtocol::Smime,
+                sign: smime.sign_by_default,
+                encrypt: smime.require_encryption,
+            });
+        }
+        if self.openpgp_enabled() {
+            return Some(EffectiveSecurity {
+                protocol: SecurityProtocol::OpenPgp,
+                sign: self.sign_by_default,
+                encrypt: self.require_encryption,
+            });
+        }
+        None
+    }
+    pub fn enabled_for_sender(&self, sender: &str) -> bool {
+        self.effective_for(sender).is_some()
+    }
+    pub fn enabled(&self) -> bool {
+        self.openpgp_enabled() || self.smime.any_enabled()
+    }
     pub fn validate(&mut self) -> Result<()> {
-        self.signing_fingerprint = fingerprint(&self.signing_fingerprint, !self.enabled())?;
+        self.signing_fingerprint = fingerprint(&self.signing_fingerprint, !self.openpgp_enabled())?;
         if self.recipient_keys.len() > 500 {
             return Err(error("Too many recipient keys"));
         }
@@ -42,6 +74,7 @@ impl MailSecurity {
             }
         }
         self.recipient_keys = keys;
+        self.smime.validate()?;
         Ok(())
     }
 }
@@ -287,7 +320,7 @@ impl Gpg {
     ) -> Result<()> {
         let mut checked = policy.clone();
         checked.validate()?;
-        if !checked.enabled() {
+        if !checked.openpgp_enabled() {
             return Ok(());
         }
         if checked.sign_by_default {
@@ -323,7 +356,7 @@ impl Gpg {
         sender: &str,
         recipients: &[Address],
     ) -> Result<Vec<u8>> {
-        if !policy.enabled() {
+        if !policy.openpgp_enabled() {
             return Ok(raw.to_vec());
         }
         let mut normalized = policy.clone();
@@ -515,6 +548,30 @@ fn multipart(
     out
 }
 
+/// Validate the active protection policy (S/MIME for `sender`, else OpenPGP)
+/// before queuing or sending mail.
+pub async fn preflight(policy: &MailSecurity, sender: &str, recipients: &[Address]) -> Result<()> {
+    let mut checked = policy.clone();
+    checked.validate()?;
+    match checked.effective_for(sender) {
+        Some(effective) if effective.protocol == SecurityProtocol::Smime => {
+            if let Some(identity) = checked.smime.identity(sender) {
+                Gpgsm::default()
+                    .preflight_identity(
+                        identity,
+                        sender,
+                        &checked.smime.recipient_certificates,
+                        recipients,
+                    )
+                    .await?;
+            }
+            Ok(())
+        }
+        Some(_) => Gpg::default().preflight(&checked, sender, recipients).await,
+        None => Ok(()),
+    }
+}
+
 /// Every transport calls this immediately before uploading MIME. Queue-time
 /// policy survives setting changes and application restarts without downgrade.
 pub async fn protect_draft(
@@ -524,10 +581,20 @@ pub async fn protect_draft(
     raw: Vec<u8>,
     recipients: Vec<Address>,
 ) -> Result<Vec<u8>> {
-    protect_queued(&Gpg::default(), db, account_id, draft_id, raw, recipients).await
+    protect_queued(
+        &Gpg::default(),
+        &Gpgsm::default(),
+        db,
+        account_id,
+        draft_id,
+        raw,
+        recipients,
+    )
+    .await
 }
 async fn protect_queued(
     gpg: &Gpg,
+    gpgsm: &Gpgsm,
     db: &Db,
     account_id: i64,
     draft_id: i64,
@@ -547,10 +614,15 @@ async fn protect_queued(
         let sender = conn.query_row("SELECT from_addr FROM messages WHERE id=?1", [draft_id], |r| r.get::<_, Option<String>>(0)).optional()?.flatten().unwrap_or_default();
         Ok((policy, sender))
     }).await?;
-    if !policy.enabled() {
-        return Ok(raw);
+    let mut normalized = policy;
+    normalized.validate()?;
+    match normalized.effective_for(&sender) {
+        Some(effective) if effective.protocol == SecurityProtocol::Smime => {
+            gpgsm.protect(&raw, &normalized, &sender, &recipients).await
+        }
+        Some(_) => gpg.protect(&raw, &normalized, &sender, &recipients).await,
+        None => Ok(raw),
     }
-    gpg.protect(&raw, &policy, &sender, &recipients).await
 }
 
 impl Core {
@@ -561,9 +633,40 @@ impl Core {
             .read(move |conn| repo::accounts::get_config(conn, account_id))
             .await?
             .ok_or_else(|| error("Account not found"))?;
-        Gpg::default()
-            .preflight(&policy, &config.email, &[])
-            .await?;
+        if policy.openpgp_enabled() {
+            Gpg::default()
+                .preflight(&policy, &config.email, &[])
+                .await?;
+        }
+        let enabled_smime: Vec<(String, SmimeIdentitySecurity)> = policy
+            .smime
+            .identities
+            .iter()
+            .filter(|(_, entry)| entry.enabled())
+            .map(|(email, entry)| (email.clone(), entry.clone()))
+            .collect();
+        if !enabled_smime.is_empty() {
+            let emails: Vec<String> = enabled_smime.iter().map(|(e, _)| e.clone()).collect();
+            self.db
+                .read(move |conn| {
+                    for email in &emails {
+                        if repo::sender_identities::get_verified(conn, account_id, email)?.is_none()
+                        {
+                            return Err(smime_error(&format!(
+                                "{email} is not a verified sender identity for this account"
+                            )));
+                        }
+                    }
+                    Ok(())
+                })
+                .await?;
+            let gpgsm = Gpgsm::default();
+            for (email, identity) in &enabled_smime {
+                gpgsm
+                    .preflight_identity(identity, email, &policy.smime.recipient_certificates, &[])
+                    .await?;
+            }
+        }
         self.db
             .write(move |conn| {
                 let mut config = repo::accounts::get_config(conn, account_id)?
@@ -571,6 +674,30 @@ impl Core {
                 config.settings.security = policy;
                 repo::accounts::set_settings(conn, account_id, &config.settings)?;
                 Ok(())
+            })
+            .await
+    }
+
+    pub async fn record_collected_smime_cert(
+        &self,
+        account_id: i64,
+        email: String,
+        fingerprint: String,
+    ) -> Result<bool> {
+        self.db
+            .write(move |conn| {
+                let Some(mut config) = repo::accounts::get_config(conn, account_id)? else {
+                    return Ok(false);
+                };
+                let changed = config
+                    .settings
+                    .security
+                    .smime
+                    .record_recipient_cert(&email, &fingerprint)?;
+                if changed {
+                    repo::accounts::set_settings(conn, account_id, &config.settings)?;
+                }
+                Ok(changed)
             })
             .await
     }
@@ -618,6 +745,10 @@ pub(crate) fn without_bcc_for_delivery(raw: &[u8]) -> Result<std::borrow::Cow<'_
 }
 
 pub struct OpenedMessage {
+    pub protocol: SecurityProtocol,
+    pub encrypted: bool,
+    pub signer: Option<SignerSummary>,
+    pub certificate_collected: bool,
     pub text: String,
     pub status: String,
     /// Authenticated inner MIME, retained only in memory until explicit export.
@@ -774,6 +905,37 @@ impl Gpg {
             }
             _ => false,
         };
+        let signer = match &signature {
+            Some(fpr) => Some(SignerSummary {
+                display: fpr.clone(),
+                issuer: None,
+                fingerprint: fpr.clone(),
+                validity: if verified {
+                    SignatureValidity::Valid
+                } else {
+                    SignatureValidity::Untrusted
+                },
+            }),
+            None => unverified.as_ref().map(|reason| {
+                let (display, fingerprint, validity) = match reason {
+                    Unverified::MissingKey(key) => {
+                        (key.clone(), key.clone(), SignatureValidity::Unchecked)
+                    }
+                    Unverified::Unchecked(key) => {
+                        (key.clone(), key.clone(), SignatureValidity::Unchecked)
+                    }
+                    Unverified::WeakHash { key, .. } => {
+                        (key.clone(), key.clone(), SignatureValidity::WeakHash)
+                    }
+                };
+                SignerSummary {
+                    display,
+                    issuer: None,
+                    fingerprint,
+                    validity,
+                }
+            }),
+        };
         let signature_status = match signature {
             Some(fpr) if verified => format!("Valid signature from the verified key {fpr}."),
             Some(fpr) => format!(
@@ -793,11 +955,51 @@ impl Gpg {
             },
         };
         Ok(OpenedMessage {
+            protocol: SecurityProtocol::OpenPgp,
+            encrypted,
+            signer,
+            certificate_collected: false,
             text,
             status: format!(
                 "{protection} {signature_status} {attachment_count} attachment(s); export the decrypted message to open them. Outer subject and addresses are not authenticated by this signature."
             ),
             mime: entity,
+        })
+    }
+
+    async fn verify_only_message(
+        &self,
+        raw: &[u8],
+        binding: Option<(&str, &str)>,
+    ) -> Result<MessageSecurityInspection> {
+        let opened = self.open_message(raw, binding).await?;
+        let (summary, detail) = match &opened.signer {
+            Some(signer) => match signer.validity {
+                SignatureValidity::Valid => (
+                    format!("OpenPGP: Signed by verified key {}", signer.fingerprint),
+                    opened.status.clone(),
+                ),
+                SignatureValidity::WeakHash => (
+                    format!("OpenPGP: Signature uses weak hash ({})", signer.fingerprint),
+                    opened.status.clone(),
+                ),
+                _ => (
+                    format!("OpenPGP: Signed by unverified key {}", signer.fingerprint),
+                    opened.status.clone(),
+                ),
+            },
+            None => (
+                "OpenPGP: Signature unverified".to_owned(),
+                opened.status.clone(),
+            ),
+        };
+        Ok(MessageSecurityInspection {
+            protocol: SecurityProtocol::OpenPgp,
+            encrypted: false,
+            signer: opened.signer,
+            certificate_collected: false,
+            summary,
+            detail,
         })
     }
 }
@@ -874,8 +1076,92 @@ fn unverified_signature(status: &str) -> Option<Unverified> {
         }
     })
 }
+/// Open either an OpenPGP or S/MIME message from raw MIME bytes.
+pub async fn open_any_message(
+    gpg: &Gpg,
+    gpgsm: &Gpgsm,
+    raw: &[u8],
+    openpgp_binding: Option<(&str, &str)>,
+    sender_email: Option<&str>,
+) -> Result<OpenedMessage> {
+    match detect_raw_protocol(raw) {
+        Some(SecurityProtocol::Smime) => {
+            let opened = gpgsm.open_message(raw, sender_email, false).await?;
+            Ok(OpenedMessage {
+                protocol: SecurityProtocol::Smime,
+                encrypted: opened.encrypted,
+                signer: opened.signer,
+                certificate_collected: false,
+                text: opened.text,
+                status: opened.status,
+                mime: opened.mime,
+            })
+        }
+        Some(SecurityProtocol::OpenPgp) => gpg.open_message(raw, openpgp_binding).await,
+        None => Err(CoreError::Other(
+            "No supported OpenPGP or S/MIME content found. Download the original .eml and open it from Security settings".into(),
+        )),
+    }
+}
+
+fn smime_inspection(opened: SmimeOpened, certificate_collected: bool) -> MessageSecurityInspection {
+    if opened.encrypted && opened.signer.is_none() {
+        return MessageSecurityInspection {
+            protocol: SecurityProtocol::Smime,
+            encrypted: true,
+            signer: None,
+            certificate_collected,
+            summary: "Encrypted with S/MIME".to_owned(),
+            detail: "Decrypt to view the message content and verify any inner signature."
+                .to_owned(),
+        };
+    }
+    let summary = match &opened.signer {
+        Some(signer) => match signer.validity {
+            SignatureValidity::Valid => {
+                format!("S/MIME: Signed by {} (valid certificate)", signer.display)
+            }
+            SignatureValidity::AddressMismatch => {
+                format!("S/MIME: Signed by {} (address mismatch)", signer.display)
+            }
+            SignatureValidity::Untrusted => {
+                format!("S/MIME: Signed by {} (untrusted issuer)", signer.display)
+            }
+            SignatureValidity::Expired => {
+                format!("S/MIME: Signed by {} (expired)", signer.display)
+            }
+            SignatureValidity::Revoked => {
+                format!("S/MIME: Signed by {} (revoked)", signer.display)
+            }
+            SignatureValidity::WeakHash => {
+                format!("S/MIME: Signed by {} (weak hash)", signer.display)
+            }
+            SignatureValidity::Unchecked => {
+                format!("S/MIME: Signed by {} (unverified)", signer.display)
+            }
+        },
+        None => "S/MIME: Signature unverified".to_owned(),
+    };
+    let mut detail = opened.status;
+    if certificate_collected {
+        detail.push_str(" Sender's certificate saved for encrypting replies.");
+    }
+    MessageSecurityInspection {
+        protocol: SecurityProtocol::Smime,
+        encrypted: opened.encrypted,
+        signer: opened.signer,
+        certificate_collected,
+        summary,
+        detail,
+    }
+}
+
 impl Core {
     pub async fn open_openpgp_message(&self, message_id: i64) -> Result<OpenedMessage> {
+        self.open_protected_message(message_id).await
+    }
+
+    pub async fn open_protected_message(&self, message_id: i64) -> Result<OpenedMessage> {
         let (detail, path, expected) = self
             .db
             .read(move |conn| {
@@ -898,25 +1184,236 @@ impl Core {
                 message_id,
                 &path,
                 MAX_CRYPTO_BYTES,
-                "OpenPGP message",
+                "protected message",
             )
             .await?
+        } else if let Ok(fetched) = self.message_original(message_id).await {
+            if fetched.len() > MAX_CRYPTO_BYTES {
+                return Err(error("Message exceeds the 100 MiB limit"));
+            }
+            fetched
         } else if let Some(attachment) = detail.attachments.iter().find(|a| {
-            a.filename
-                .as_deref()
-                .is_some_and(|n| n.eq_ignore_ascii_case("encrypted.asc"))
+            a.filename.as_deref().is_some_and(|n| {
+                n.eq_ignore_ascii_case("encrypted.asc") || n.eq_ignore_ascii_case("smime.p7m")
+            })
         }) {
             let path = self.get_attachment(attachment.id).await?;
-            crate::file_io::read(path, MAX_CRYPTO_BYTES, "OpenPGP payload").await?
+            crate::file_io::read(path, MAX_CRYPTO_BYTES, "encrypted payload").await?
         } else {
-            return Err(error(
-                "Original MIME is unavailable. Download the original .eml from your provider and use Open message file in OpenPGP settings",
+            return Err(CoreError::Other(
+                "Original MIME is unavailable. Download the original .eml from your provider and use Open message file in Security settings".into(),
             ));
         };
+        if matches!(detect_raw_protocol(&raw), Some(SecurityProtocol::Smime)) {
+            let sender =
+                (!detail.from.email.trim().is_empty()).then_some(detail.from.email.as_str());
+            let mut opened = Gpgsm::default().open_message(&raw, sender, false).await?;
+            let mut collected = false;
+            if let Some((email, fpr)) = opened.collectible_cert.take()
+                && self
+                    .record_collected_smime_cert(detail.account_id, email, fpr)
+                    .await
+                    .unwrap_or(false)
+            {
+                collected = true;
+                opened
+                    .status
+                    .push_str(" Sender's certificate saved for encrypting replies.");
+            }
+            return Ok(OpenedMessage {
+                protocol: SecurityProtocol::Smime,
+                encrypted: opened.encrypted,
+                signer: opened.signer,
+                certificate_collected: collected,
+                text: opened.text,
+                status: opened.status,
+                mime: opened.mime,
+            });
+        }
         let binding = expected
             .as_deref()
             .map(|key| (detail.from.email.as_str(), key));
         Gpg::default().open_message(&raw, binding).await
+    }
+
+    /// Inspect a message's OpenPGP or S/MIME status without invoking
+    /// decryption or triggering a passphrase prompt.
+    pub async fn inspect_message_security(
+        &self,
+        message_id: i64,
+    ) -> Result<Option<MessageSecurityInspection>> {
+        let (detail, path, expected) = self
+            .db
+            .read(move |conn| {
+                let detail = repo::messages::detail(conn, message_id)?;
+                let path = repo::messages::get_row(conn, message_id)?.and_then(|r| r.raw_path);
+                let config = repo::accounts::get_config(conn, detail.account_id)?
+                    .ok_or_else(|| error("Account not found"))?;
+                let expected = config
+                    .settings
+                    .security
+                    .recipient_keys
+                    .get(&detail.from.email.to_lowercase())
+                    .cloned();
+                Ok((detail, path, expected))
+            })
+            .await?;
+
+        let detected = detect_protection(
+            &detail.attachments,
+            detail.text_body.as_deref(),
+            detail.html_body.as_deref(),
+        );
+        match detected {
+            DetectedProtection::None => Ok(None),
+            DetectedProtection::OpenPgpEncrypted => Ok(Some(MessageSecurityInspection {
+                protocol: SecurityProtocol::OpenPgp,
+                encrypted: true,
+                signer: None,
+                certificate_collected: false,
+                summary: "Encrypted with OpenPGP".to_owned(),
+                detail: "Decrypt to view the message content and verify any inner signature."
+                    .to_owned(),
+            })),
+            DetectedProtection::SmimeEncrypted => {
+                // Peek at local raw MIME so opaque-signed smime.p7m without an
+                // smime-type parameter can still be verified without pinentry.
+                if let Some(raw_path) = path
+                    && !cfg!(mobile)
+                    && let Ok(raw) = self
+                        .read_original(
+                            detail.account_id,
+                            message_id,
+                            &raw_path,
+                            MAX_CRYPTO_BYTES,
+                            "protected message",
+                        )
+                        .await
+                    && matches!(detect_smime_raw_kind(&raw), Some(CmsContentKind::Signed))
+                {
+                    let sender = (!detail.from.email.trim().is_empty())
+                        .then_some(detail.from.email.as_str());
+                    return match Gpgsm::default().open_message(&raw, sender, true).await {
+                        Ok(mut opened) => {
+                            let collected =
+                                if let Some((email, fpr)) = opened.collectible_cert.take() {
+                                    self.record_collected_smime_cert(detail.account_id, email, fpr)
+                                        .await
+                                        .unwrap_or(false)
+                                } else {
+                                    false
+                                };
+                            Ok(Some(smime_inspection(opened, collected)))
+                        }
+                        Err(err) => Ok(Some(MessageSecurityInspection {
+                            protocol: SecurityProtocol::Smime,
+                            encrypted: false,
+                            signer: None,
+                            certificate_collected: false,
+                            summary: "S/MIME: Signature invalid or unverified".to_owned(),
+                            detail: err.to_string(),
+                        })),
+                    };
+                }
+                Ok(Some(MessageSecurityInspection {
+                    protocol: SecurityProtocol::Smime,
+                    encrypted: true,
+                    signer: None,
+                    certificate_collected: false,
+                    summary: "Encrypted with S/MIME".to_owned(),
+                    detail: "Decrypt to view the message content and verify any inner signature."
+                        .to_owned(),
+                }))
+            }
+            DetectedProtection::SmimeSigned | DetectedProtection::OpenPgpSigned => {
+                let protocol = if detected == DetectedProtection::SmimeSigned {
+                    SecurityProtocol::Smime
+                } else {
+                    SecurityProtocol::OpenPgp
+                };
+                if cfg!(mobile) {
+                    return Ok(Some(MessageSecurityInspection {
+                        protocol,
+                        encrypted: false,
+                        signer: None,
+                        certificate_collected: false,
+                        summary: format!("{}: Signature not checked on mobile", protocol.label()),
+                        detail: "Desktop GnuPG is required to verify signatures.".to_owned(),
+                    }));
+                }
+                let raw = match path {
+                    Some(raw_path) => self
+                        .read_original(
+                            detail.account_id,
+                            message_id,
+                            &raw_path,
+                            MAX_CRYPTO_BYTES,
+                            "signed message",
+                        )
+                        .await
+                        .ok(),
+                    None => self
+                        .message_original(message_id)
+                        .await
+                        .ok()
+                        .filter(|b| b.len() <= MAX_CRYPTO_BYTES),
+                };
+                let Some(raw) = raw else {
+                    return Ok(Some(MessageSecurityInspection {
+                        protocol,
+                        encrypted: false,
+                        signer: None,
+                        certificate_collected: false,
+                        summary: format!("{}: Signature not verified", protocol.label()),
+                        detail: "Original MIME is unavailable to verify the signature.".to_owned(),
+                    }));
+                };
+                match protocol {
+                    SecurityProtocol::Smime => {
+                        let sender = (!detail.from.email.trim().is_empty())
+                            .then_some(detail.from.email.as_str());
+                        match Gpgsm::default().open_message(&raw, sender, true).await {
+                            Ok(mut opened) => {
+                                let collected = if let Some((email, fpr)) =
+                                    opened.collectible_cert.take()
+                                {
+                                    self.record_collected_smime_cert(detail.account_id, email, fpr)
+                                        .await
+                                        .unwrap_or(false)
+                                } else {
+                                    false
+                                };
+                                Ok(Some(smime_inspection(opened, collected)))
+                            }
+                            Err(err) => Ok(Some(MessageSecurityInspection {
+                                protocol: SecurityProtocol::Smime,
+                                encrypted: false,
+                                signer: None,
+                                certificate_collected: false,
+                                summary: "S/MIME: Signature invalid or unverified".to_owned(),
+                                detail: err.to_string(),
+                            })),
+                        }
+                    }
+                    SecurityProtocol::OpenPgp => {
+                        let binding = expected
+                            .as_deref()
+                            .map(|key| (detail.from.email.as_str(), key));
+                        match Gpg::default().verify_only_message(&raw, binding).await {
+                            Ok(inspection) => Ok(Some(inspection)),
+                            Err(err) => Ok(Some(MessageSecurityInspection {
+                                protocol: SecurityProtocol::OpenPgp,
+                                encrypted: false,
+                                signer: None,
+                                certificate_collected: false,
+                                summary: "OpenPGP: Signature invalid or unverified".to_owned(),
+                                detail: err.to_string(),
+                            })),
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1449,14 +1946,22 @@ mod tests {
             .unwrap();
         let raw = b"From: alias@example.org\r\nSubject: From the alias\r\nContent-Type: text/plain\r\n\r\nHello\r\n".to_vec();
         sign_with(&core.db, alias_key).await;
-        let signed = protect_queued(&gpg, &core.db, 1, draft, raw.clone(), vec![])
-            .await
-            .unwrap();
+        let signed = protect_queued(
+            &gpg,
+            &Gpgsm::default(),
+            &core.db,
+            1,
+            draft,
+            raw.clone(),
+            vec![],
+        )
+        .await
+        .unwrap();
         assert!(String::from_utf8_lossy(&signed).contains("multipart/signed"));
         // A key for the account's own address doesn't sign for the alias.
         sign_with(&core.db, account_key).await;
         assert!(
-            protect_queued(&gpg, &core.db, 1, draft, raw, vec![])
+            protect_queued(&gpg, &Gpgsm::default(), &core.db, 1, draft, raw, vec![])
                 .await
                 .is_err()
         );
@@ -1488,6 +1993,7 @@ mod tests {
             sign_by_default: true,
             require_encryption: true,
             recipient_keys: BTreeMap::from([("bob@example.org".into(), bob.clone())]),
+            smime: Default::default(),
         };
         let protected = gpg
             .protect(&raw, &policy, "alice@example.org", &recipients)
@@ -1676,6 +2182,7 @@ mod tests {
             sign_by_default: true,
             require_encryption: true,
             recipient_keys: BTreeMap::from([("bob@example.org".into(), bob.clone())]),
+            smime: Default::default(),
         };
         let raw = b"From: alice@example.org\r\nTo: bob@example.org\r\nSubject: Hi\r\nContent-Type: text/plain\r\n\r\nPrivate message\r\n";
         // Signed and then encrypted, as this app sends it, and both in one

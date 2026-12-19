@@ -240,6 +240,7 @@ async fn scheduled_signed_message(binary: String, fingerprint: String) {
                 sign_by_default: true,
                 require_encryption: false,
                 recipient_keys: BTreeMap::new(),
+                smime: Default::default(),
             },
         )
         .await

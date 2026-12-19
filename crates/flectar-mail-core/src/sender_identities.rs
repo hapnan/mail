@@ -291,10 +291,14 @@ impl Core {
                         "{email} is managed by the provider and cannot be removed here"
                     )));
                 }
-                let mut changed = account
+                let key = email.to_lowercase();
+                let mut changed = account.settings.identity_copies.remove(&key).is_some();
+                changed |= account
                     .settings
-                    .identity_copies
-                    .remove(&email.to_lowercase())
+                    .security
+                    .smime
+                    .identities
+                    .remove(&key)
                     .is_some();
                 if account
                     .settings

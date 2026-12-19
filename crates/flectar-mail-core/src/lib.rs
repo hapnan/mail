@@ -7706,7 +7706,9 @@ impl Core {
                     MailProtocol::Gmail | MailProtocol::Jmap => true,
                     MailProtocol::Imap | MailProtocol::Pop3 | MailProtocol::Local => false,
                 };
-                let sync_remote_account = if !security.enabled() && uploads_drafts {
+                let sync_remote_account = if !security.enabled_for_sender(&sender.email)
+                    && uploads_drafts
+                {
                     tx.execute(
                         "UPDATE pending_actions SET state='cancelled',finished_at=?2
                          WHERE message_id=?1 AND kind='save_draft' AND state='pending'",
@@ -8152,9 +8154,7 @@ impl Core {
                 ))
             })
             .await?;
-        crate::mail_security::Gpg::default()
-            .preflight(&policy, &sender, &recipients)
-            .await?;
+        crate::mail_security::preflight(&policy, &sender, &recipients).await?;
         // With Flectar Mail Sync, a scheduled send can go out from any of
         // the user's devices: a Gmail or JMAP draft waits on the mail
         // server, and an IMAP or POP3 message travels in its record. A
@@ -8164,7 +8164,7 @@ impl Core {
         // A JMAP server that holds scheduled mail sends it even with every
         // device off, from the account's Scheduled mailbox.
         let server_hold = match (protocol, args.send_at) {
-            (MailProtocol::Jmap, Some(send_at)) if !policy.enabled() => {
+            (MailProtocol::Jmap, Some(send_at)) if !policy.enabled_for_sender(&sender) => {
                 self.db
                     .read(move |conn| server_holds(conn, draft_id, send_at))
                     .await?
@@ -8176,7 +8176,7 @@ impl Core {
             // uploaded again from this device's copy.
             MailProtocol::Gmail | MailProtocol::Jmap
                 if args.send_at.is_some()
-                    && !policy.enabled()
+                    && !policy.enabled_for_sender(&sender)
                     && !server_hold
                     && held_email.is_none() =>
             {

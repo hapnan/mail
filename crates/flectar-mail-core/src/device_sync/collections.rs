@@ -261,7 +261,7 @@ fn entry(collection: &str, body: Value) -> Entry {
 /// Account settings each device keeps to itself: how much mail it keeps,
 /// for POP3 what it leaves on the server, how often it checks for mail and
 /// whether it listens for it, which go with the device's battery and network,
-/// and its OpenPGP settings, whose keys only that device has.
+/// and its OpenPGP and S/MIME settings, whose keys only that device has.
 const PER_DEVICE_ACCOUNT_SETTINGS: &[&str] = &[
     "mailHistory",
     "download",
@@ -1539,7 +1539,7 @@ fn set_or_remove(
 }
 
 /// The synced account settings over this device's own mail history, POP3
-/// retention and OpenPGP settings.
+/// retention, OpenPGP and S/MIME settings.
 fn merged_account_settings(current: &AccountSettings, synced: &AccountSettings) -> AccountSettings {
     let mut merged = AccountSettings {
         mail_history: current.mail_history,
@@ -3037,6 +3037,21 @@ mod tests {
         let mut config = repo::accounts::get_config(&conn, id).unwrap().unwrap();
         config.settings.security.sign_by_default = true;
         config.settings.security.signing_fingerprint = "F".repeat(40);
+        config.settings.security.smime.identities.insert(
+            "me@example.com".into(),
+            crate::mail_security::SmimeIdentitySecurity {
+                certificate_fingerprint: "A".repeat(40),
+                encryption_certificate_fingerprint: String::new(),
+                sign_by_default: true,
+                require_encryption: true,
+            },
+        );
+        config
+            .settings
+            .security
+            .smime
+            .recipient_certificates
+            .insert("peer@example.com".into(), "B".repeat(40));
         let body = account_body(&config, &Settings::default(), 0).unwrap();
         assert!(body["settings"].get("security").is_none(), "{body}");
 
